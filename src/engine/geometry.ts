@@ -1,4 +1,5 @@
-import { ArmId, Point2D, SimConfig, TurnIntent } from './types';
+import { ArmId, Point2D, SimConfig, TurnIntent, VehicleClass } from './types';
+import { computeRearAxleOffTrackingOffset } from './vehicleKinematics';
 
 export interface PathSample {
   x: number;
@@ -256,7 +257,9 @@ export function sampleWithLateralOffset(
   dist: number,
   lateralOffset: number,
   lateralVel = 0,
-  speed = 0
+  speed = 0,
+  wheelbase?: number,
+  vClass?: VehicleClass
 ): PathSample {
   const base = path.sample(dist);
   let steerYaw = 0;
@@ -267,20 +270,22 @@ export function sampleWithLateralOffset(
       speedScale;
   }
   const heading = wrapAngle(base.heading + steerYaw);
-  if (Math.abs(lateralOffset) < 1e-4) {
-    return steerYaw !== 0 ? { ...base, heading } : base;
-  }
 
-  // Smooth cosine taper on turning paths inside [stopLineDist, exitLineDist] to avoid sharp apex cuts
-  let taper = 1.0;
+  // Physically grounded rear-axle off-tracking inside turn curves (replaces artificial cosine pinch)
+  let effOffset = lateralOffset;
   if ((path.turn === 'left' || path.turn === 'right') && dist > path.stopLineDist && dist < path.exitLineDist) {
     const span = path.exitLineDist - path.stopLineDist;
-    if (span > 1e-6) {
-      const w = (dist - path.stopLineDist) / span;
-      taper = 1.0 - 0.65 * 0.5 * (1 - Math.cos(Math.PI * 2 * w));
+    if (span > 1e-6 && vClass && vClass !== 'motor') {
+      const wb = wheelbase ?? (vClass === 'heavy' ? 5.4 : 2.7);
+      // Negate because computeRearAxleOffTrackingOffset uses right-hand lane normal
+      // while geometry.ts uses Canvas outward-left normal (sin h, -cos h).
+      effOffset += -computeRearAxleOffTrackingOffset(path.turn, dist - path.stopLineDist, span, wb, vClass);
     }
   }
-  const effOffset = lateralOffset * taper;
+
+  if (Math.abs(effOffset) < 1e-4) {
+    return steerYaw !== 0 ? { ...base, heading } : base;
+  }
 
   // In Canvas 2D (+X East, +Y South), outward-left of heading vector (cos h, sin h) is (sin h, -cos h)
   return {

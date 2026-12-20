@@ -418,6 +418,36 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         className="w-4 h-4 accent-slate-900 rounded cursor-pointer transition-colors duration-100"
                       />
                     </label>
+
+                    <div className="pt-2 border-t border-slate-100 space-y-2">
+                      <div className="text-xs font-semibold text-slate-800">
+                        Modul Realisme & Fisika
+                      </div>
+                      <div className="grid grid-cols-1 gap-1.5">
+                        {(
+                          [
+                            { key: 'pedestriansEnabled', label: 'Pejalan Kaki & Zebra Cross' },
+                            { key: 'sideFrictionEnabled', label: 'Hambatan Samping (Angkot / Parkir)' },
+                            { key: 'emergencyEnabled', label: 'Kendaraan Darurat & Preemption' },
+                            { key: 'incidentsEnabled', label: 'Near-Miss TTC & Insiden Jalan' },
+                            { key: 'articulationEnabled', label: 'Artikulasi Trailer Kendaraan Berat' },
+                          ] as const
+                        ).map((opt) => (
+                          <label
+                            key={opt.key}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border border-slate-200 bg-slate-50/70 text-[11px] text-slate-700 cursor-pointer hover:bg-slate-50 transition-colors duration-100"
+                          >
+                            <span>{opt.label}</span>
+                            <input
+                              type="checkbox"
+                              checked={config[opt.key] !== false}
+                              onChange={(e) => onChangeConfig({ [opt.key]: e.target.checked })}
+                              className="w-3.5 h-3.5 accent-indigo-600 rounded cursor-pointer transition-colors duration-100"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                    </div>
                   </section>
 
                   <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">

@@ -7,12 +7,22 @@ import {
 import { CompiledTopology } from '../engine/topologyTypes';
 import {
   DriverArchetype,
+  LosGrade,
   MapOverlayLayers,
   SimConfig,
   SimSnapshot,
   Vehicle,
   VehicleIntentTag,
 } from '../engine/types';
+
+const LOS_BADGE_CLS: Record<LosGrade, string> = {
+  A: 'bg-emerald-50 text-emerald-700 ring-emerald-600/25',
+  B: 'bg-emerald-50 text-emerald-700 ring-emerald-600/25',
+  C: 'bg-amber-50 text-amber-700 ring-amber-600/25',
+  D: 'bg-amber-50 text-amber-800 ring-amber-600/30',
+  E: 'bg-rose-50 text-rose-700 ring-rose-600/25',
+  F: 'bg-rose-100 text-rose-800 ring-rose-700/35',
+};
 
 export const ARCHETYPE_COLORS: Record<DriverArchetype, string> = {
   defensive: '#10B981',
@@ -109,6 +119,7 @@ export interface MapHudOverlayProps {
   showResetView?: boolean;
   resetViewLabel?: string;
   onResetView?: () => void;
+  showDiagnostics?: boolean;
 }
 
 export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
@@ -123,6 +134,7 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
   showResetView = false,
   resetViewLabel,
   onResetView,
+  showDiagnostics = false,
 }) => {
   const phaseLabel = PHASE_PRESET_LABELS[config.signalPhasePreset ?? '4-phase-split'] ?? '4-Fase';
   const weatherMode = config.environment?.weather ?? 'clear';
@@ -134,6 +146,12 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
   const hasMedianHud = customArms
     ? customArms.some((a) => a.medianWidth > 0.05)
     : config.hasMedian;
+
+  const gameplay = liveSnap.stats.gameplay;
+  const emergencyActive = Boolean(liveSnap.stats.emergencyPreemption?.active);
+  const activeIncidentCount = liveSnap.stats.activeIncidentCount ?? 0;
+  const activePedestrianCount = liveSnap.stats.activePedestrianCount ?? 0;
+
   const showHudPill = Boolean(
     config.scenarioName ||
       config.customTopology ||
@@ -142,7 +160,11 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
       hasMedianHud ||
       config.yellowBoxEnabled ||
       (config.signalPhasePreset && config.signalPhasePreset !== '4-phase-split') ||
-      weatherMode !== 'clear'
+      weatherMode !== 'clear' ||
+      gameplay ||
+      emergencyActive ||
+      activeIncidentCount > 0 ||
+      activePedestrianCount > 0
   );
 
   const anyOverlayActive =
@@ -209,6 +231,32 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
               {weatherMode === 'heavy-rain' ? 'Hujan Lebat' : 'Gerimis'}
             </span>
           )}
+          {gameplay && (
+            <span
+              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ring-1 ring-inset transition-colors duration-100 ${LOS_BADGE_CLS[gameplay.losGrade]}`}
+              title={`Skor Keseluruhan: ${Math.round(gameplay.overallScore)}`}
+            >
+              <span>LOS {gameplay.losGrade}</span>
+              <span className="opacity-70">·</span>
+              <span>{Math.round(gameplay.overallScore)}</span>
+            </span>
+          )}
+          {emergencyActive && (
+            <span className="inline-flex items-center gap-1 rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white ring-1 ring-inset ring-blue-500 animate-pulse">
+              <span className="inline-block h-1.5 w-1.5 rounded-full bg-blue-300" />
+              <span>DARURAT</span>
+            </span>
+          )}
+          {activeIncidentCount > 0 && (
+            <span className="rounded bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-800 ring-1 ring-inset ring-amber-600/35">
+              INSIDEN: {activeIncidentCount}
+            </span>
+          )}
+          {activePedestrianCount > 0 && (
+            <span className="rounded bg-teal-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-teal-700 ring-1 ring-inset ring-teal-600/25">
+              PEJALAN: {activePedestrianCount}
+            </span>
+          )}
         </div>
       )}
 
@@ -270,6 +318,16 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
                             V2V
                           </span>
                         )}
+                        {inspectedVehicle.isEmergency && (
+                          <span className="rounded bg-rose-600 px-1 py-0.5 font-mono text-[9px] font-bold text-white ring-1 ring-inset ring-blue-400 animate-pulse">
+                            DARURAT
+                          </span>
+                        )}
+                        {inspectedVehicle.inIncidentId !== undefined && (
+                          <span className="rounded bg-amber-100 px-1 py-0.5 font-mono text-[9px] font-bold text-amber-800 ring-1 ring-inset ring-amber-600/35">
+                            INSIDEN
+                          </span>
+                        )}
                       </div>
                       <div className="text-[10px] text-slate-500 mt-0.5 truncate">
                         {ARCHETYPE_TRAITS[arch].label}
@@ -294,6 +352,47 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
                       {intent.label}
                     </span>
                   </div>
+
+                  {/* Physics Diagnostics Row */}
+                  {(showDiagnostics ||
+                    inspectedVehicle.lockReason ||
+                    inspectedVehicle.blockerId !== undefined ||
+                    inspectedVehicle.ttcMin !== undefined) && (
+                    <div className="rounded-md border border-rose-100 bg-rose-50/70 px-2 py-1.5 space-y-1">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[9px] font-semibold uppercase tracking-wide text-rose-700">
+                          Diagnostik Fisika
+                        </span>
+                        {inspectedVehicle.ttcMin !== undefined && Number.isFinite(inspectedVehicle.ttcMin) && (
+                          <span
+                            className={`rounded px-1 py-0.5 font-mono text-[9px] font-bold ring-1 ring-inset ${
+                              inspectedVehicle.ttcMin < 2.0
+                                ? 'bg-rose-100 text-rose-800 ring-rose-600/35'
+                                : inspectedVehicle.ttcMin < 3.5
+                                  ? 'bg-amber-50 text-amber-800 ring-amber-600/30'
+                                  : 'bg-white text-slate-700 ring-slate-300/70'
+                            }`}
+                          >
+                            TTC {inspectedVehicle.ttcMin.toFixed(1)}s
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1 font-mono text-[9.5px] text-slate-700">
+                        {inspectedVehicle.lockReason ? (
+                          <span className="rounded bg-white px-1.5 py-0.5 text-rose-700 ring-1 ring-inset ring-rose-300/70">
+                            {inspectedVehicle.lockReason}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">Tidak terkunci</span>
+                        )}
+                        {inspectedVehicle.blockerId !== undefined && (
+                          <span className="rounded bg-rose-600/10 px-1.5 py-0.5 font-semibold text-rose-800">
+                            Blocker #{inspectedVehicle.blockerId}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Speed, Wait & Route */}
                   <div className="grid grid-cols-2 gap-1.5 rounded-md bg-slate-50 border border-slate-100 px-2 py-1.5">

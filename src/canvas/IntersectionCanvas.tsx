@@ -8,7 +8,10 @@ import { CompiledTopology } from '../engine/topologyTypes';
 import {
   DriverArchetype,
   FrictionHeatmapSnapshot,
+  IncidentEvent,
   MapOverlayLayers,
+  Pedestrian,
+  SideFrictionZone,
   SignalColor,
   SimConfig,
   SimSnapshot,
@@ -24,6 +27,15 @@ import {
   worldToScreen,
   zoomAroundScreenPoint,
 } from './viewport';
+
+export type MapInteractionTool = 'select' | 'roadwork' | 'emergency' | 'signal';
+
+export interface MapCanvasAction {
+  tool: 'roadwork' | 'emergency' | 'signal';
+  worldX: number;
+  worldY: number;
+  armId?: string;
+}
 
 export interface IntersectionCanvasProps {
   snapshotRef: React.MutableRefObject<SimSnapshot>;
@@ -42,6 +54,111 @@ export interface IntersectionCanvasProps {
   onSelectVehicle?: (id: number | null) => void;
   /** Optional legacy toggle retained for backward compatibility (overlayLayers takes priority). */
   showDriverOverlay?: boolean;
+  /** Interactive map placement/action tool. */
+  interactionTool?: MapInteractionTool;
+  /** Callback fired when clicking the canvas with a non-select interaction tool. */
+  onMapAction?: (action: MapCanvasAction) => void;
+  /** Enables physics diagnostics blocker lines and selected lock tag. */
+  showDiagnostics?: boolean;
+}
+
+interface SkidSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  birthTime: number;
+  active: boolean;
+}
+
+interface RenderPose {
+  x: number;
+  y: number;
+  heading: number;
+}
+
+interface SunShadow {
+  x: number;
+  y: number;
+  alpha: number;
+}
+
+const MAX_SKID_SEGMENTS = 240;
+const SKID_FADE_SEC = 4.0;
+const SKID_SAMPLE_INTERVAL_SEC = 0.075;
+const INTERP_ALPHA = 0.55;
+
+const PED_SHIRT_COLORS = [
+  '#3B82F6',
+  '#10B981',
+  '#F59E0B',
+  '#EC4899',
+  '#6366F1',
+  '#0EA5E9',
+  '#14B8A6',
+  '#64748B',
+] as const;
+
+function createSkidRingBuffer(): SkidSegment[] {
+  const buf: SkidSegment[] = new Array(MAX_SKID_SEGMENTS);
+  for (let i = 0; i < MAX_SKID_SEGMENTS; i++) {
+    buf[i] = { x1: 0, y1: 0, x2: 0, y2: 0, birthTime: -100, active: false };
+  }
+  return buf;
+}
+
+/**
+ * Ide #12: Directional sun shadow offset computed from simulated clockHour.
+ * Short near solar noon (12:00), elongated morning/evening, faint at night.
+ */
+function computeSunShadow(clockHour: number, out: SunShadow): void {
+  const h = ((clockHour % 24) + 24) % 24;
+  if (h >= 6 && h <= 18) {
+    const t = (h - 12) / 6; // -1 at 06:00, 0 at 12:00, +1 at 18:00
+    out.x = t * 0.85;
+    out.y = 0.22 + Math.abs(t) * 0.28;
+    out.alpha = 0.24 - Math.abs(t) * 0.09;
+  } else if ((h >= 5 && h < 6) || (h > 18 && h <= 19)) {
+    out.x = h < 6 ? -0.65 : 0.65;
+    out.y = 0.36;
+    out.alpha = 0.1;
+  } else {
+    out.x = 0.18;
+    out.y = 0.18;
+    out.alpha = 0.07;
+  }
+}
+
+/**
+ * Ide #2: Sub-frame pose interpolation (prevX, prevY, prevHeading -> x, y, heading)
+ * with shortest-angle wraparound protection and teleport guard.
+ */
+function writeInterpolatedPose(v: Vehicle, out: RenderPose): void {
+  if (
+    v.prevX !== undefined &&
+    v.prevY !== undefined &&
+    v.speed >= 0.08
+  ) {
+    const dx = v.x - v.prevX;
+    const dy = v.y - v.prevY;
+    if (dx * dx + dy * dy < 16.0) {
+      out.x = v.prevX + dx * INTERP_ALPHA;
+      out.y = v.prevY + dy * INTERP_ALPHA;
+      if (v.prevHeading !== undefined) {
+        let dH = v.heading - v.prevHeading;
+        while (dH > Math.PI) dH -= Math.PI * 2;
+        while (dH < -Math.PI) dH += Math.PI * 2;
+        out.heading =
+          Math.abs(dH) < 1.2 ? v.prevHeading + dH * INTERP_ALPHA : v.heading;
+      } else {
+        out.heading = v.heading;
+      }
+      return;
+    }
+  }
+  out.x = v.x;
+  out.y = v.y;
+  out.heading = v.heading;
 }
 
 const ARCHETYPE_CAPSULE_FILL: Record<DriverArchetype, string> = {
@@ -124,6 +241,9 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
   selectedVehicleId = null,
   onSelectVehicle,
   showDriverOverlay = false,
+  interactionTool = 'select',
+  onMapAction,
+  showDiagnostics = false,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -144,6 +264,14 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
   const pillPosBufRef = useRef<Float32Array>(new Float32Array(512));
   const pendingPanRef = useRef<{ x: number; y: number } | null>(null);
   const panRafRef = useRef<number | null>(null);
+
+  // Zero-GC reusable scratch objects & skid-mark ring buffer (Ide #2, #12)
+  const poseScratchRef = useRef<RenderPose>({ x: 0, y: 0, heading: 0 });
+  const targetPoseScratchRef = useRef<RenderPose>({ x: 0, y: 0, heading: 0 });
+  const shadowScratchRef = useRef<SunShadow>({ x: 0.2, y: 0.2, alpha: 0.2 });
+  const skidMarksRef = useRef<SkidSegment[] | null>(null);
+  const skidCursorRef = useRef(0);
+  const lastSkidSampleRef = useRef(-1);
 
   const dragRef = useRef<{
     active: boolean;
@@ -382,6 +510,21 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
     [schedulePanUpdate]
   );
 
+  const sigPositions = useMemo<{ armId: string; x: number; y: number; outY: number }[]>(() => {
+    if (isCustomTopo) {
+      return compiledTopology.armOrder.map((armId) => {
+        const arm = compiledTopology.armsById[armId];
+        return { armId, x: arm.signalPos.x, y: arm.signalPos.y, outY: arm.outDir.y };
+      });
+    }
+    return [
+      { armId: 'north', x: halfRoad + 2.7, y: -halfBox - 2.7, outY: -1 },
+      { armId: 'south', x: -halfRoad - 2.7, y: halfBox + 2.7, outY: 1 },
+      { armId: 'west', x: -halfBox - 2.7, y: -halfRoad - 2.7, outY: -1 },
+      { armId: 'east', x: halfBox + 2.7, y: halfRoad + 2.7, outY: 1 },
+    ];
+  }, [isCustomTopo, compiledTopology, halfRoad, halfBox]);
+
   const finishPointer = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>, isCancel: boolean) => {
       const drag = dragRef.current;
@@ -399,29 +542,60 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         // ignore
       }
 
-      if (!isCancel && !wasDrag && onSelectVehicle) {
+      if (!isCancel && !wasDrag) {
         const rect = e.currentTarget.getBoundingClientRect();
-        const hitId = hitTestVehicle(e.clientX - rect.left, e.clientY - rect.top);
-        onSelectVehicle(hitId);
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+
+        if (interactionTool && interactionTool !== 'select' && onMapAction) {
+          const curSize = sizeRef.current;
+          const curPan = panRef.current;
+          const vp = computeViewport(
+            curSize.width,
+            curSize.height,
+            totalExtentRef.current,
+            zoomRef.current,
+            curPan.x,
+            curPan.y
+          );
+          const wPt = screenToWorld(vp, sx, sy);
+          if (interactionTool === 'signal') {
+            let bestArmId: string | undefined;
+            let bestDist = 9.0;
+            for (let i = 0; i < sigPositions.length; i++) {
+              const sp = sigPositions[i];
+              const d = Math.hypot(wPt.x - sp.x, wPt.y - sp.y);
+              if (d <= bestDist) {
+                bestDist = d;
+                bestArmId = sp.armId;
+              }
+            }
+            if (bestArmId !== undefined) {
+              onMapAction({
+                tool: 'signal',
+                worldX: wPt.x,
+                worldY: wPt.y,
+                armId: bestArmId,
+              });
+            }
+          } else {
+            onMapAction({
+              tool: interactionTool,
+              worldX: wPt.x,
+              worldY: wPt.y,
+            });
+          }
+          return;
+        }
+
+        if (onSelectVehicle) {
+          const hitId = hitTestVehicle(sx, sy);
+          onSelectVehicle(hitId);
+        }
       }
     },
-    [hitTestVehicle, onSelectVehicle]
+    [hitTestVehicle, onSelectVehicle, interactionTool, onMapAction, sigPositions]
   );
-
-  const sigPositions = useMemo<{ armId: string; x: number; y: number; outY: number }[]>(() => {
-    if (isCustomTopo) {
-      return compiledTopology.armOrder.map((armId) => {
-        const arm = compiledTopology.armsById[armId];
-        return { armId, x: arm.signalPos.x, y: arm.signalPos.y, outY: arm.outDir.y };
-      });
-    }
-    return [
-      { armId: 'north', x: halfRoad + 2.7, y: -halfBox - 2.7, outY: -1 },
-      { armId: 'south', x: -halfRoad - 2.7, y: halfBox + 2.7, outY: 1 },
-      { armId: 'west', x: -halfBox - 2.7, y: -halfRoad - 2.7, outY: -1 },
-      { armId: 'east', x: halfBox + 2.7, y: halfRoad + 2.7, outY: 1 },
-    ];
-  }, [isCustomTopo, compiledTopology, halfRoad, halfBox]);
 
   useLayoutEffect(() => {
     if (typeof document === 'undefined') return;
@@ -515,9 +689,79 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
     const pulseWave = 0.5 + 0.5 * Math.sin(simTime * 6.0);
     const env = stats.environment;
     const headlightsOn = (env?.ambientDarkness ?? 0) > 0.1 || (env?.rainIntensity ?? 0) > 0.5;
+    const rainSprayActive = (env?.rainIntensity ?? 0) > 0.15;
+    const rainIntensity = env?.rainIntensity ?? 0;
 
-    // Populate zero-GC vehicle lookup map only when social vectors or inspector vectors need it
-    const needMap = resolvedLayers.socialVectors || selectedVehicleId !== null;
+    // Ide #12: Directional sun shadow vector from clockHour
+    const sunShadow = shadowScratchRef.current;
+    computeSunShadow(env?.clockHour ?? 10, sunShadow);
+
+    // Initialize zero-GC skid mark ring buffer on demand
+    if (!skidMarksRef.current) {
+      skidMarksRef.current = createSkidRingBuffer();
+    }
+    const skidBuf = skidMarksRef.current;
+    if (simTime < lastSkidSampleRef.current - 0.1) {
+      // Simulation reset detected — clear ring buffer
+      for (let i = 0; i < MAX_SKID_SEGMENTS; i++) {
+        skidBuf[i].active = false;
+      }
+      skidCursorRef.current = 0;
+      lastSkidSampleRef.current = -1;
+    }
+
+    // Record skid streaks periodically when hard braking or involved in incident
+    if (simTime - lastSkidSampleRef.current >= SKID_SAMPLE_INTERVAL_SEC) {
+      lastSkidSampleRef.current = simTime;
+      for (let i = 0; i < vehicles.length; i++) {
+        const v = vehicles[i];
+        const skidding =
+          (Boolean(v.brakingHard) && v.speed > 2.5) ||
+          (v.inIncidentId !== undefined && v.speed > 0.4);
+        if (!skidding) continue;
+        const cosH = Math.cos(v.heading);
+        const sinH = Math.sin(v.heading);
+        const rearDist = v.length * 0.36;
+        const segLen = Math.min(1.6, Math.max(0.45, v.speed * 0.085));
+        const rx = v.x - cosH * rearDist;
+        const ry = v.y - sinH * rearDist;
+        if (v.vClass === 'motor') {
+          const seg = skidBuf[skidCursorRef.current];
+          skidCursorRef.current = (skidCursorRef.current + 1) % MAX_SKID_SEGMENTS;
+          seg.x1 = rx;
+          seg.y1 = ry;
+          seg.x2 = rx - cosH * segLen;
+          seg.y2 = ry - sinH * segLen;
+          seg.birthTime = simTime;
+          seg.active = true;
+        } else {
+          const trackHalf = v.width * 0.34;
+          const px = -sinH * trackHalf;
+          const py = cosH * trackHalf;
+          const segL = skidBuf[skidCursorRef.current];
+          skidCursorRef.current = (skidCursorRef.current + 1) % MAX_SKID_SEGMENTS;
+          segL.x1 = rx + px;
+          segL.y1 = ry + py;
+          segL.x2 = rx + px - cosH * segLen;
+          segL.y2 = ry + py - sinH * segLen;
+          segL.birthTime = simTime;
+          segL.active = true;
+
+          const segR = skidBuf[skidCursorRef.current];
+          skidCursorRef.current = (skidCursorRef.current + 1) % MAX_SKID_SEGMENTS;
+          segR.x1 = rx - px;
+          segR.y1 = ry - py;
+          segR.x2 = rx - px - cosH * segLen;
+          segR.y2 = ry - py - sinH * segLen;
+          segR.birthTime = simTime;
+          segR.active = true;
+        }
+      }
+    }
+
+    // Populate zero-GC vehicle lookup map when social vectors, inspector, or diagnostics need it
+    const needMap =
+      resolvedLayers.socialVectors || selectedVehicleId !== null || showDiagnostics;
     const vMap = vehicleMapRef.current;
     if (needMap) {
       vMap.clear();
@@ -525,6 +769,9 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         vMap.set(vehicles[i].id, vehicles[i]);
       }
     }
+
+    const pose = poseScratchRef.current;
+    const targetPose = targetPoseScratchRef.current;
 
     // ================= WORLD SPACE PASS =================
     ctx.save();
@@ -536,15 +783,37 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
       drawFrictionHeatmap(ctx, snap.frictionGrid, focusedArchetype);
     }
 
-    // 2. Vehicles + Under-Chassis Accent + Lights/Blinkers + Tactical Cues + Salient Emotion Bars
+    // 1b. Ide #12: Fading tire skid marks on asphalt (below vehicles)
+    drawSkidMarks(ctx, skidBuf, simTime);
+
+    // 1c. Ide #7: Side Friction Zones (angkot-stop, parked, roadwork)
+    if (snap.sideFrictionZones && snap.sideFrictionZones.length > 0) {
+      drawSideFrictionZones(ctx, snap.sideFrictionZones, blinkOn, sunShadow);
+    }
+
+    // 1d. Ide #9: Active Incident zones (hazard ring & skid halo under vehicles)
+    if (snap.incidents && snap.incidents.length > 0) {
+      drawIncidentGroundLayers(ctx, snap.incidents, pulseWave, blinkOn);
+    }
+
+    // 2. Vehicles + Sun Shadow + Articulated Trailer + Rain Spray + Lights/Strobes + Tactical Cues
     for (let i = 0; i < vehicles.length; i++) {
       const v = vehicles[i];
+      writeInterpolatedPose(v, pose);
       const isSelected = selectedVehicleId !== null && v.id === selectedVehicleId;
       const dimmed =
         focusedArchetype !== null && v.archetype !== focusedArchetype && !isSelected;
+
+      if (rainSprayActive && v.speed > 3.5) {
+        drawRainTireSpray(ctx, v, pose, simTime, rainIntensity, dimmed);
+      }
+
       drawVehicle(
         ctx,
         v,
+        pose,
+        simTime,
+        sunShadow,
         blinkOn,
         headlightsOn,
         pulseWave,
@@ -553,16 +822,49 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
       );
     }
 
+    // 2b. Ide #6: Pedestrians (top-down architectural figures above road/markings)
+    if (snap.pedestrians && snap.pedestrians.length > 0) {
+      drawPedestrians(ctx, snap.pedestrians, simTime, pulseWave, sunShadow);
+    }
+
+    // 2c. Ide #9: Rising smoke/steam wisps for unresolved incidents (above vehicles)
+    if (snap.incidents && snap.incidents.length > 0) {
+      drawIncidentSmokePlumes(ctx, snap.incidents, simTime);
+    }
+
     // 3. Ide #9, #10, #11: Pairwise Social Interaction Vectors Layer
     if (resolvedLayers.socialVectors) {
-      drawSocialInteractionVectors(ctx, vehicles, vMap, pulseWave, focusedArchetype, selectedVehicleId);
+      drawSocialInteractionVectors(
+        ctx,
+        vehicles,
+        vMap,
+        pulseWave,
+        focusedArchetype,
+        selectedVehicleId,
+        pose,
+        targetPose
+      );
+    }
+
+    // 3b. Ide #12: Physics Diagnostics Blocker Lines (dashed rose vector to blockerId)
+    if (showDiagnostics) {
+      drawDiagnosticsBlockerLines(
+        ctx,
+        vehicles,
+        vMap,
+        selectedVehicleId,
+        pose,
+        targetPose
+      );
     }
 
     // 4. Ide #12: Selected Vehicle Target Reticle & Live Target Relation Vectors
+    let selectedVehicleForHud: Vehicle | null = null;
     if (selectedVehicleId !== null) {
       const sel = vMap.get(selectedVehicleId);
       if (sel) {
-        drawSelectedVehicleReticleAndLinks(ctx, sel, vMap, pulseWave);
+        selectedVehicleForHud = sel;
+        drawSelectedVehicleReticleAndLinks(ctx, sel, vMap, pulseWave, pose, targetPose);
       }
     }
 
@@ -576,6 +878,16 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
       const color: SignalColor = armColors[sp.armId] ?? 'red';
       const rightArrowColor = arrowColors[sp.armId];
       const img = getLoadedAsset(SIGNAL_IMG[color]);
+
+      if (interactionTool === 'signal') {
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, 4.2 + pulseWave * 1.1, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(14, 165, 233, ${(0.45 + 0.35 * pulseWave).toFixed(2)})`;
+        ctx.lineWidth = 0.32;
+        ctx.setLineDash([0.7, 0.45]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
 
       ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
       ctx.strokeStyle = '#CBD5E1';
@@ -649,8 +961,14 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         vehicles,
         focusedArchetype,
         selectedVehicleId,
-        pillPosBufRef.current
+        pillPosBufRef.current,
+        pose
       );
+    }
+
+    // Ide #12: Tiny crisp diagnostics lock tag near selected vehicle
+    if (showDiagnostics && selectedVehicleForHud) {
+      drawSelectedLockTag(ctx, vp, selectedVehicleForHud, pose);
     }
 
     // Countdown pills on all currently-green/yellow arms
@@ -728,6 +1046,8 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
     resolvedLayers,
     focusedArchetype,
     selectedVehicleId,
+    showDiagnostics,
+    interactionTool,
   ]);
 
   const drawFrameRef = useRef(drawFrame);
@@ -761,6 +1081,8 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
     resolvedLayers,
     focusedArchetype,
     selectedVehicleId,
+    showDiagnostics,
+    interactionTool,
     size,
     assetVer,
     config,
@@ -773,6 +1095,12 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
 
   const liveSnap = uiSnapshot ?? snapshotRef.current;
 
+  const canvasCursorClass = isDragging
+    ? 'cursor-grabbing'
+    : interactionTool && interactionTool !== 'select'
+      ? 'cursor-crosshair'
+      : 'cursor-grab';
+
   return (
     <div
       ref={containerRef}
@@ -784,7 +1112,7 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         onPointerMove={handlePointerMove}
         onPointerUp={(e) => finishPointer(e, false)}
         onPointerCancel={(e) => finishPointer(e, true)}
-        className={`block w-full h-full touch-none ${isDragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+        className={`block w-full h-full touch-none ${canvasCursorClass}`}
         role="img"
         aria-label={
           config.scenarioName
@@ -805,6 +1133,7 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         showResetView={isViewTransformed}
         resetViewLabel={`${Math.round(zoom * 100)}%`}
         onResetView={handleResetView}
+        showDiagnostics={showDiagnostics}
       />
     </div>
   );
@@ -885,28 +1214,640 @@ function drawFrictionHeatmap(
 }
 
 /**
- * Ide #1, #3, #4, #5–#8: Draws a single vehicle with under-chassis archetype capsule,
- * front+rear blinkers, hard-brake bloom, event-driven tactical cues, and salient emotion/caution bars.
+ * Ide #12: Renders fading dark tire skid streaks from the pre-allocated ring buffer.
+ */
+function drawSkidMarks(
+  ctx: CanvasRenderingContext2D,
+  skidBuf: SkidSegment[],
+  simTime: number
+): void {
+  ctx.save();
+  ctx.lineWidth = 0.22;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < MAX_SKID_SEGMENTS; i++) {
+    const seg = skidBuf[i];
+    if (!seg.active) continue;
+    const age = simTime - seg.birthTime;
+    if (age < 0 || age > SKID_FADE_SEC) {
+      seg.active = false;
+      continue;
+    }
+    const alpha = (1 - age / SKID_FADE_SEC) * 0.34;
+    ctx.strokeStyle = `rgba(15, 23, 42, ${alpha.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.moveTo(seg.x1, seg.y1);
+    ctx.lineTo(seg.x2, seg.y2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/**
+ * Ide #12: Faint white translucent tire water-spray droplets behind fast vehicles in rain.
+ */
+function drawRainTireSpray(
+  ctx: CanvasRenderingContext2D,
+  v: Vehicle,
+  pose: RenderPose,
+  simTime: number,
+  rainIntensity: number,
+  dimmed: boolean
+): void {
+  ctx.save();
+  if (dimmed) ctx.globalAlpha = 0.22;
+  ctx.translate(pose.x, pose.y);
+  ctx.rotate(pose.heading + Math.PI / 2);
+
+  const halfL = v.length * 0.5;
+  const trackX = v.vClass === 'motor' ? 0 : v.width * 0.34;
+  const speedNorm = Math.min(1, (v.speed - 3.0) / 10.0);
+  const sprayAlpha = (0.14 + rainIntensity * 0.2 + speedNorm * 0.14);
+  const baseLen = 0.75 + speedNorm * 1.4;
+
+  ctx.fillStyle = `rgba(241, 245, 249, ${sprayAlpha.toFixed(2)})`;
+  const phase = (simTime * 14 + v.id * 1.37) % 1;
+  const sideCount = v.vClass === 'motor' ? 1 : 2;
+  for (let s = 0; s < sideCount; s++) {
+    const sx = sideCount === 1 ? 0 : s === 0 ? -trackX : trackX;
+    for (let k = 0; k < 3; k++) {
+      const f = ((k / 3) + phase) % 1;
+      const spread = (k - 1) * 0.16 + (s === 0 ? -0.05 : 0.05);
+      const dy = halfL + 0.1 + f * baseLen;
+      const r = (0.12 + f * 0.19) * (v.vClass === 'motor' ? 0.8 : 1.0);
+      ctx.beginPath();
+      ctx.arc(sx + spread * f, dy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Ide #7: Side Friction Zones — angkot ngetem stops, parked cars, and roadwork barricades.
+ */
+function drawSideFrictionZones(
+  ctx: CanvasRenderingContext2D,
+  zones: SideFrictionZone[],
+  blinkOn: boolean,
+  sunShadow: SunShadow
+): void {
+  for (let i = 0; i < zones.length; i++) {
+    const z = zones[i];
+    const hw = Math.max(0.9, z.width * 0.5);
+    const hl = Math.max(1.5, z.length * 0.5);
+
+    ctx.save();
+    ctx.translate(z.x, z.y);
+    ctx.rotate(z.heading + Math.PI / 2);
+
+    if (z.kind === 'angkot-stop') {
+      // Amber-dashed curb bay
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.14)';
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = 0.16;
+      ctx.setLineDash([0.55, 0.35]);
+      ctx.beginPath();
+      ctx.roundRect(-hw - 0.3, -hl - 0.35, z.width + 0.6, z.length + 0.7, 0.4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Shadow
+      ctx.fillStyle = `rgba(15, 23, 42, ${sunShadow.alpha.toFixed(2)})`;
+      ctx.beginPath();
+      ctx.roundRect(-hw * 0.82 + sunShadow.x * 0.7, -hl * 0.86 + sunShadow.y * 0.7, hw * 1.64, hl * 1.72, 0.35);
+      ctx.fill();
+
+      // Compact stopped angkot/microbus body
+      ctx.fillStyle = '#0EA5E9';
+      ctx.strokeStyle = '#0C4A6E';
+      ctx.lineWidth = 0.12;
+      ctx.beginPath();
+      ctx.roundRect(-hw * 0.78, -hl * 0.84, hw * 1.56, hl * 1.68, 0.35);
+      ctx.fill();
+      ctx.stroke();
+
+      // Roof cabin tint + front windshield
+      ctx.fillStyle = '#E0F2FE';
+      ctx.beginPath();
+      ctx.roundRect(-hw * 0.56, -hl * 0.55, hw * 1.12, hl * 1.18, 0.22);
+      ctx.fill();
+      ctx.fillStyle = '#0F172A';
+      ctx.fillRect(-hw * 0.56, -hl * 0.68, hw * 1.12, hl * 0.18);
+
+      // Dual hazard flash
+      if (blinkOn) {
+        ctx.fillStyle = '#F59E0B';
+        ctx.beginPath();
+        ctx.arc(-hw * 0.62, -hl * 0.76, 0.16, 0, Math.PI * 2);
+        ctx.arc(hw * 0.62, -hl * 0.76, 0.16, 0, Math.PI * 2);
+        ctx.arc(-hw * 0.62, hl * 0.76, 0.16, 0, Math.PI * 2);
+        ctx.arc(hw * 0.62, hl * 0.76, 0.16, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (z.kind === 'parked') {
+      // Subtle slate bay
+      ctx.fillStyle = 'rgba(100, 116, 139, 0.12)';
+      ctx.strokeStyle = 'rgba(71, 85, 105, 0.65)';
+      ctx.lineWidth = 0.12;
+      ctx.setLineDash([0.45, 0.35]);
+      ctx.beginPath();
+      ctx.roundRect(-hw - 0.2, -hl - 0.25, z.width + 0.4, z.length + 0.5, 0.3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Ground shadow
+      ctx.fillStyle = `rgba(15, 23, 42, ${(sunShadow.alpha * 0.9).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.roundRect(-hw * 0.78 + sunShadow.x * 0.6, -hl * 0.8 + sunShadow.y * 0.6, hw * 1.56, hl * 1.6, 0.32);
+      ctx.fill();
+
+      // Parked slate car box
+      ctx.fillStyle = '#64748B';
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 0.11;
+      ctx.beginPath();
+      ctx.roundRect(-hw * 0.76, -hl * 0.8, hw * 1.52, hl * 1.6, 0.32);
+      ctx.fill();
+      ctx.stroke();
+
+      // Windshield & rear glass
+      ctx.fillStyle = '#CBD5E1';
+      ctx.fillRect(-hw * 0.52, -hl * 0.42, hw * 1.04, hl * 0.8);
+      ctx.fillStyle = '#1E293B';
+      ctx.fillRect(-hw * 0.54, -hl * 0.56, hw * 1.08, hl * 0.16);
+
+      // Subtle hazard dots
+      if (blinkOn) {
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.9)';
+        ctx.beginPath();
+        ctx.arc(-hw * 0.58, hl * 0.72, 0.13, 0, Math.PI * 2);
+        ctx.arc(hw * 0.58, hl * 0.72, 0.13, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      // 'roadwork': orange-white striped barricade + traffic cones + label
+      ctx.fillStyle = 'rgba(249, 115, 22, 0.16)';
+      ctx.strokeStyle = '#EA580C';
+      ctx.lineWidth = 0.16;
+      ctx.setLineDash([0.5, 0.35]);
+      ctx.beginPath();
+      ctx.roundRect(-hw - 0.25, -hl - 0.25, z.width + 0.5, z.length + 0.5, 0.28);
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Striped barricade slab
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(-hw * 0.84, -hl * 0.76, hw * 1.68, hl * 1.52, 0.18);
+      ctx.clip();
+      ctx.fillStyle = '#F97316';
+      ctx.fillRect(-hw, -hl, hw * 2, hl * 2);
+      ctx.fillStyle = '#FFFFFF';
+      for (let sy = -hl - hw; sy < hl + hw; sy += 0.95) {
+        ctx.beginPath();
+        ctx.moveTo(-hw, sy);
+        ctx.lineTo(hw, sy + 0.65);
+        ctx.lineTo(hw, sy + 1.08);
+        ctx.lineTo(-hw, sy + 0.43);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+
+      ctx.strokeStyle = '#9A3412';
+      ctx.lineWidth = 0.12;
+      ctx.beginPath();
+      ctx.roundRect(-hw * 0.84, -hl * 0.76, hw * 1.68, hl * 1.52, 0.18);
+      ctx.stroke();
+
+      // Traffic cones at corners
+      const cxOff = hw * 0.92;
+      const cyOff = hl * 0.88;
+      for (const sx of [-cxOff, cxOff]) {
+        for (const sy of [-cyOff, cyOff]) {
+          ctx.fillStyle = '#F97316';
+          ctx.beginPath();
+          ctx.arc(sx, sy, 0.26, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.beginPath();
+          ctx.arc(sx, sy, 0.11, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+    ctx.restore();
+
+    // Upright compact label for roadwork / angkot-stop
+    if (z.kind === 'roadwork') {
+      const label = z.label || 'Galian Jalan';
+      ctx.save();
+      ctx.font = '700 0.78px "Inter", sans-serif';
+      const tw = ctx.measureText(label).width + 0.65;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      ctx.beginPath();
+      ctx.roundRect(z.x - tw * 0.5, z.y - 0.55, tw, 1.1, 0.25);
+      ctx.fill();
+      ctx.fillStyle = '#FDBA74';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, z.x, z.y + 0.02);
+      ctx.restore();
+    }
+  }
+}
+
+/**
+ * Ide #9: Active Incident ground layers (dark skid halo & flashing double-hazard perimeter ring).
+ */
+function drawIncidentGroundLayers(
+  ctx: CanvasRenderingContext2D,
+  incidents: IncidentEvent[],
+  pulseWave: number,
+  blinkOn: boolean
+): void {
+  for (let i = 0; i < incidents.length; i++) {
+    const inc = incidents[i];
+    if (inc.resolved) continue;
+    const baseR = Math.max(2.2, inc.radius);
+
+    ctx.save();
+    ctx.translate(inc.x, inc.y);
+
+    // Dark skid halo around incident
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.22)';
+    ctx.beginPath();
+    ctx.arc(0, 0, baseR * 0.85, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Inner amber flashing ring
+    ctx.strokeStyle = blinkOn ? 'rgba(245, 158, 11, 0.92)' : 'rgba(244, 63, 94, 0.72)';
+    ctx.lineWidth = 0.22;
+    ctx.setLineDash([0.65, 0.4]);
+    ctx.beginPath();
+    ctx.arc(0, 0, baseR + 0.35, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Outer pulsing hazard ring
+    ctx.setLineDash([]);
+    ctx.strokeStyle = `rgba(245, 158, 11, ${(0.22 + 0.32 * pulseWave).toFixed(2)})`;
+    ctx.lineWidth = 0.16;
+    ctx.beginPath();
+    ctx.arc(0, 0, baseR + 0.9 + pulseWave * 0.75, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+}
+
+/**
+ * Ide #9: Rising translucent smoke/steam circles above unresolved incidents.
+ */
+function drawIncidentSmokePlumes(
+  ctx: CanvasRenderingContext2D,
+  incidents: IncidentEvent[],
+  simTime: number
+): void {
+  for (let i = 0; i < incidents.length; i++) {
+    const inc = incidents[i];
+    if (inc.resolved) continue;
+    ctx.save();
+    for (let k = 0; k < 4; k++) {
+      const life = ((simTime * 0.45 + k * 0.25 + inc.id * 0.17) % 1);
+      const driftX = Math.sin(simTime * 1.4 + k * 2.1 + inc.id) * 0.45 * life + life * 0.65;
+      const driftY = -life * 2.4;
+      const r = 0.38 + life * 0.85;
+      const alpha = (1 - life) * (inc.severity === 'fender-bender' ? 0.3 : 0.22);
+      ctx.fillStyle =
+        inc.severity === 'fender-bender'
+          ? `rgba(71, 85, 105, ${alpha.toFixed(3)})`
+          : `rgba(226, 232, 240, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(inc.x + driftX, inc.y + driftY, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+/**
+ * Ide #6: Architectural top-down pedestrians (head + shoulder pill, amber ring if jaywalking, stride bob).
+ */
+function drawPedestrians(
+  ctx: CanvasRenderingContext2D,
+  pedestrians: Pedestrian[],
+  simTime: number,
+  pulseWave: number,
+  sunShadow: SunShadow
+): void {
+  for (let i = 0; i < pedestrians.length; i++) {
+    const p = pedestrians[i];
+    if (p.state === 'done') continue;
+
+    const bob = p.state === 'crossing' ? Math.sin(simTime * 11 + p.id * 1.7) * 0.08 : 0;
+    const shirt = PED_SHIRT_COLORS[Math.abs(p.id) % PED_SHIRT_COLORS.length];
+
+    ctx.save();
+    ctx.translate(p.x, p.y);
+
+    // Amber alert ring when jaywalking
+    if (p.isJaywalking) {
+      ctx.strokeStyle = `rgba(245, 158, 11, ${(0.55 + 0.38 * pulseWave).toFixed(2)})`;
+      ctx.lineWidth = 0.14;
+      ctx.beginPath();
+      ctx.arc(0, 0, 0.72 + pulseWave * 0.18, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Tiny ground shadow
+    ctx.fillStyle = `rgba(15, 23, 42, ${(sunShadow.alpha * 0.9).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.ellipse(sunShadow.x * 0.45, sunShadow.y * 0.45, 0.36, 0.24, p.heading + Math.PI / 2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.rotate(p.heading + Math.PI / 2);
+
+    // Subtle alternating stride sway
+    ctx.fillStyle = '#1E293B';
+    ctx.beginPath();
+    ctx.arc(-0.14, bob * 1.4, 0.1, 0, Math.PI * 2);
+    ctx.arc(0.14, -bob * 1.4, 0.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Shoulder pill
+    ctx.fillStyle = shirt;
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.65)';
+    ctx.lineWidth = 0.07;
+    ctx.beginPath();
+    ctx.roundRect(-0.34, -0.18 + bob * 0.2, 0.68, 0.36, 0.18);
+    ctx.fill();
+    ctx.stroke();
+
+    // Head circle
+    ctx.fillStyle = '#FDE68A';
+    ctx.beginPath();
+    ctx.arc(0, -0.02 + bob * 0.15, 0.19, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Dark hair/cap top accent
+    ctx.fillStyle = '#1E293B';
+    ctx.beginPath();
+    ctx.arc(0, 0.02 + bob * 0.15, 0.14, 0, Math.PI);
+    ctx.fill();
+
+    ctx.restore();
+  }
+}
+
+/**
+ * Ide #12: Physics diagnostics dashed rose vector lines pointing stopped vehicles to their blockerId.
+ */
+function drawDiagnosticsBlockerLines(
+  ctx: CanvasRenderingContext2D,
+  vehicles: Vehicle[],
+  vMap: Map<number, Vehicle>,
+  selectedVehicleId: number | null,
+  pose: RenderPose,
+  targetPose: RenderPose
+): void {
+  ctx.save();
+  for (let i = 0; i < vehicles.length; i++) {
+    const v = vehicles[i];
+    if (v.blockerId === undefined) continue;
+    const isSelected = selectedVehicleId !== null && v.id === selectedVehicleId;
+    if (!isSelected && v.speed >= 0.8) continue;
+    const blocker = vMap.get(v.blockerId);
+    if (!blocker || blocker.id === v.id) continue;
+
+    writeInterpolatedPose(v, pose);
+    writeInterpolatedPose(blocker, targetPose);
+    const dx = targetPose.x - pose.x;
+    const dy = targetPose.y - pose.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.4 || dist > 65) continue;
+
+    ctx.strokeStyle = isSelected ? '#F43F5E' : 'rgba(244, 63, 94, 0.55)';
+    ctx.lineWidth = isSelected ? 0.24 : 0.14;
+    ctx.setLineDash([0.5, 0.35]);
+    ctx.beginPath();
+    ctx.moveTo(pose.x, pose.y);
+    ctx.lineTo(targetPose.x, targetPose.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = isSelected ? '#F43F5E' : 'rgba(244, 63, 94, 0.72)';
+    ctx.beginPath();
+    ctx.arc(targetPose.x, targetPose.y, isSelected ? 0.34 : 0.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/**
+ * Ide #12: Crisp screen-space physics lockReason tag near the selected vehicle.
+ */
+function drawSelectedLockTag(
+  ctx: CanvasRenderingContext2D,
+  vp: CanvasViewport,
+  sel: Vehicle,
+  pose: RenderPose
+): void {
+  const hasLock = Boolean(sel.lockReason) || sel.blockerId !== undefined;
+  if (!hasLock) return;
+  writeInterpolatedPose(sel, pose);
+  const pt = worldToScreen(vp, pose.x, pose.y);
+  const parts: string[] = [];
+  if (sel.lockReason) parts.push(sel.lockReason);
+  if (sel.blockerId !== undefined) parts.push(`#${sel.blockerId}`);
+  const text = `LOCK: ${parts.join(' · ')}`;
+
+  ctx.save();
+  ctx.font = '700 9.5px "JetBrains Mono", monospace';
+  const tw = ctx.measureText(text).width + 10;
+  const footprintPx = Math.max(sel.length, sel.width) * 0.5 * vp.pxPerMeter;
+  const tx = pt.x;
+  const ty = pt.y + Math.min(30, Math.max(14, footprintPx + 11));
+  ctx.fillStyle = 'rgba(136, 19, 55, 0.94)';
+  ctx.strokeStyle = '#FB7185';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.roundRect(tx - tw * 0.5, ty - 8, tw, 16, 4);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#FFE4E6';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, tx, ty + 0.5);
+  ctx.restore();
+}
+
+/**
+ * Ide #1, #3, #4, #5–#8, #12: Draws a single vehicle with directional sun shadow,
+ * articulated heavy trailer & hitch coupler, motorcycle lean scale, emergency strobe,
+ * under-chassis archetype capsule, lights/blinkers, tactical cues, and emotion/caution bars.
  * Strictly zero ctx.shadowBlur for locked 60 FPS on 100+ vehicles.
  */
 function drawVehicle(
   ctx: CanvasRenderingContext2D,
   v: Vehicle,
+  pose: RenderPose,
+  simTime: number,
+  sunShadow: SunShadow,
   blinkOn: boolean,
   headlightsOn: boolean,
   pulseWave: number,
   layers: MapOverlayLayers,
   dimmed: boolean
 ): void {
+  const halfW = v.width * 0.5;
+  const halfL = v.length * 0.5;
+
+  // 0a. Ide #5: Articulated heavy trailer & dark hitch coupler (drawn in world space below cab)
+  if (
+    v.trailerX !== undefined &&
+    v.trailerY !== undefined &&
+    v.trailerHeading !== undefined &&
+    v.trailerLength !== undefined &&
+    v.trailerLength > 0.5
+  ) {
+    const tLen = v.trailerLength;
+    const tHalfL = tLen * 0.5;
+    const tHalfW = halfW * 0.96;
+
+    const cabRearX = pose.x - Math.cos(pose.heading) * (halfL * 0.88);
+    const cabRearY = pose.y - Math.sin(pose.heading) * (halfL * 0.88);
+    const trailerFrontX = v.trailerX + Math.cos(v.trailerHeading) * (tHalfL * 0.92);
+    const trailerFrontY = v.trailerY + Math.sin(v.trailerHeading) * (tHalfL * 0.92);
+
+    ctx.save();
+    if (dimmed) ctx.globalAlpha = 0.22;
+
+    // Hitch coupler bar connecting cab rear to trailer front
+    ctx.strokeStyle = '#1E293B';
+    ctx.lineWidth = Math.max(0.28, v.width * 0.14);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cabRearX, cabRearY);
+    ctx.lineTo(trailerFrontX, trailerFrontY);
+    ctx.stroke();
+
+    // Hitch pin dot
+    ctx.fillStyle = '#94A3B8';
+    ctx.beginPath();
+    ctx.arc(cabRearX, cabRearY, 0.16, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Trailer sun shadow (world space offset so direction stays true to sun!)
+    ctx.save();
+    ctx.translate(v.trailerX + sunShadow.x, v.trailerY + sunShadow.y);
+    ctx.rotate(v.trailerHeading + Math.PI / 2);
+    ctx.fillStyle = `rgba(15, 23, 42, ${sunShadow.alpha.toFixed(2)})`;
+    ctx.beginPath();
+    ctx.roundRect(-tHalfW, -tHalfL, tHalfW * 2, tLen, 0.28);
+    ctx.fill();
+    ctx.restore();
+
+    // Trailer body at its own world pose
+    ctx.save();
+    ctx.translate(v.trailerX, v.trailerY);
+    ctx.rotate(v.trailerHeading + Math.PI / 2);
+
+    ctx.fillStyle = '#E2E8F0';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 0.14;
+    ctx.beginPath();
+    ctx.roundRect(-tHalfW, -tHalfL, tHalfW * 2, tLen, 0.25);
+    ctx.fill();
+    ctx.stroke();
+
+    // Container roof ribs
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.45)';
+    ctx.lineWidth = 0.08;
+    const ribStep = Math.max(0.75, tLen / 6);
+    for (let ry = -tHalfL + ribStep; ry < tHalfL - 0.35; ry += ribStep) {
+      ctx.beginPath();
+      ctx.moveTo(-tHalfW + 0.16, ry);
+      ctx.lineTo(tHalfW - 0.16, ry);
+      ctx.stroke();
+    }
+
+    // Rear amber/red reflectors + brake bars
+    if (v.brakingHard) {
+      ctx.fillStyle = '#FF1E42';
+      ctx.fillRect(-tHalfW + 0.14, tHalfL - 0.24, tHalfW * 0.52, 0.2);
+      ctx.fillRect(tHalfW - 0.14 - tHalfW * 0.52, tHalfL - 0.24, tHalfW * 0.52, 0.2);
+    } else if (v.speed < 0.8) {
+      ctx.fillStyle = 'rgba(220, 38, 38, 0.78)';
+      ctx.fillRect(-tHalfW + 0.16, tHalfL - 0.2, tHalfW * 0.46, 0.16);
+      ctx.fillRect(tHalfW - 0.16 - tHalfW * 0.46, tHalfL - 0.2, tHalfW * 0.46, 0.16);
+    }
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // 0b. Ide #8: Emergency preemption pulsing priority ring in world space
+  if (v.isEmergency) {
+    const strobeRed = Math.floor(simTime * 10) % 2 === 0;
+    const ringR = Math.max(halfW, halfL) + 1.1 + pulseWave * 1.1;
+    ctx.save();
+    if (dimmed) ctx.globalAlpha = 0.35;
+    ctx.translate(pose.x, pose.y);
+    ctx.strokeStyle = strobeRed
+      ? `rgba(239, 68, 68, ${(0.38 + 0.34 * pulseWave).toFixed(2)})`
+      : `rgba(37, 99, 235, ${(0.38 + 0.34 * pulseWave).toFixed(2)})`;
+    ctx.lineWidth = 0.24;
+    ctx.beginPath();
+    ctx.arc(0, 0, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 0c. Ide #12: Directional ground shadow (world-space offset so sun direction stays consistent!)
+  const lean =
+    v.vClass === 'motor' && v.leanAngle
+      ? Math.max(-0.6, Math.min(0.6, v.leanAngle))
+      : 0;
+  ctx.save();
+  if (dimmed) ctx.globalAlpha = 0.12;
+  ctx.translate(
+    pose.x + sunShadow.x * (v.vClass === 'motor' ? 0.72 : 1.0),
+    pose.y + sunShadow.y * (v.vClass === 'motor' ? 0.72 : 1.0)
+  );
+  ctx.rotate(pose.heading + Math.PI / 2);
+  if (lean !== 0) {
+    ctx.translate(lean * 0.24, 0);
+    ctx.scale(1 - Math.abs(lean) * 0.1, 1);
+  }
+  ctx.fillStyle = `rgba(15, 23, 42, ${sunShadow.alpha.toFixed(2)})`;
+  ctx.beginPath();
+  ctx.roundRect(
+    -halfW * 0.96,
+    -halfL * 0.94,
+    v.width * 0.96,
+    v.length * 0.94,
+    v.vClass === 'motor' ? 0.24 : 0.36
+  );
+  ctx.fill();
+  ctx.restore();
+
   ctx.save();
   if (dimmed) {
     ctx.globalAlpha = 0.22;
   }
-  ctx.translate(v.x, v.y);
-  ctx.rotate(v.heading + Math.PI / 2);
+  ctx.translate(pose.x, pose.y);
+  ctx.rotate(pose.heading + Math.PI / 2);
 
-  const halfW = v.width * 0.5;
-  const halfL = v.length * 0.5;
+  // Ide #5: Subtle top-down motorcycle lean scale & lateral shift
+  if (lean !== 0) {
+    ctx.translate(lean * 0.14, 0);
+    ctx.scale(1 - Math.abs(lean) * 0.12, 1);
+  }
 
   // 1. Subtle headlight cones during rain or dusk/night
   if (headlightsOn) {
@@ -1024,6 +1965,36 @@ function drawVehicle(
     ctx.fillStyle =
       v.vClass === 'motor' ? '#F59E0B' : v.vClass === 'heavy' ? '#475569' : '#1E293B';
     ctx.fillRect(-halfW, -halfL, v.width, v.length);
+  }
+
+  // 6b. Ide #8: Emergency roof lightbar alternating red/blue strobe (zero shadowBlur!)
+  if (v.isEmergency) {
+    const strobeRed = Math.floor(simTime * 10) % 2 === 0;
+    const barW = Math.min(1.5, v.width * 0.72);
+    const barY = -halfL * 0.18;
+    const leftColor = strobeRed ? '#EF4444' : '#1E3A8A';
+    const rightColor = strobeRed ? '#7F1D1D' : '#2563EB';
+    const haloColor = strobeRed
+      ? 'rgba(239, 68, 68, 0.34)'
+      : 'rgba(37, 99, 235, 0.34)';
+
+    // Translucent directional strobe wash
+    ctx.fillStyle = haloColor;
+    ctx.beginPath();
+    ctx.arc(strobeRed ? -barW * 0.26 : barW * 0.26, barY, barW * 0.95, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Lightbar housing
+    ctx.fillStyle = '#0F172A';
+    ctx.beginPath();
+    ctx.roundRect(-barW * 0.52, barY - 0.18, barW * 1.04, 0.36, 0.1);
+    ctx.fill();
+
+    // Left / Right lenses
+    ctx.fillStyle = leftColor;
+    ctx.fillRect(-barW * 0.46, barY - 0.12, barW * 0.42, 0.24);
+    ctx.fillStyle = rightColor;
+    ctx.fillRect(barW * 0.04, barY - 0.12, barW * 0.42, 0.24);
   }
 
   // 7. Ide #1: Reverse Lights, Hard-Brake Bloom vs Ordinary Idle Stop Bars
@@ -1325,20 +2296,23 @@ function drawSocialInteractionVectors(
   vMap: Map<number, Vehicle>,
   pulseWave: number,
   focusedArchetype: DriverArchetype | null,
-  selectedVehicleId: number | null
+  selectedVehicleId: number | null,
+  pose: RenderPose,
+  targetPose: RenderPose
 ): void {
   for (let i = 0; i < vehicles.length; i++) {
     const v = vehicles[i];
     const isSelected = selectedVehicleId !== null && v.id === selectedVehicleId;
     const dimmed = focusedArchetype !== null && v.archetype !== focusedArchetype && !isSelected;
+    writeInterpolatedPose(v, pose);
 
     // Ide #9: Tailgate Pressure (> 0.55) behind pressured vehicle
     const tg = v.tailgatePressure ?? 0;
     if (tg > 0.55) {
       ctx.save();
       if (dimmed) ctx.globalAlpha = 0.24;
-      ctx.translate(v.x, v.y);
-      ctx.rotate(v.heading + Math.PI / 2);
+      ctx.translate(pose.x, pose.y);
+      ctx.rotate(pose.heading + Math.PI / 2);
 
       const halfL = v.length * 0.5;
       const linkLen = 1.45 + tg * 1.15;
@@ -1377,8 +2351,9 @@ function drawSocialInteractionVectors(
           target.handshakePartnerId === v.id &&
           v.id > target.id;
         if (!isMutualDup) {
-          const dx = target.x - v.x;
-          const dy = target.y - v.y;
+          writeInterpolatedPose(target, targetPose);
+          const dx = targetPose.x - pose.x;
+          const dy = targetPose.y - pose.y;
           const dist = Math.hypot(dx, dy);
           if (dist > 0.8 && dist < 34) {
             ctx.save();
@@ -1390,14 +2365,14 @@ function drawSocialInteractionVectors(
             ctx.lineWidth = 0.16;
             ctx.setLineDash([0.62, 0.42]);
             ctx.beginPath();
-            ctx.moveTo(v.x, v.y);
-            ctx.lineTo(target.x, target.y);
+            ctx.moveTo(pose.x, pose.y);
+            ctx.lineTo(targetPose.x, targetPose.y);
             ctx.stroke();
             ctx.setLineDash([]);
 
             // Subtle midpoint node pip
-            const mx = (v.x + target.x) * 0.5;
-            const my = (v.y + target.y) * 0.5;
+            const mx = (pose.x + targetPose.x) * 0.5;
+            const my = (pose.y + targetPose.y) * 0.5;
             ctx.fillStyle = isHandshake ? '#10B981' : '#0EA5E9';
             ctx.beginPath();
             ctx.arc(mx, my, 0.24, 0, Math.PI * 2);
@@ -1413,8 +2388,8 @@ function drawSocialInteractionVectors(
     if (flank > 0.1 && (v.archetype === 'defensive' || v.archetype === 'transit')) {
       ctx.save();
       if (dimmed) ctx.globalAlpha = 0.22;
-      ctx.translate(v.x, v.y);
-      ctx.rotate(v.heading + Math.PI / 2);
+      ctx.translate(pose.x, pose.y);
+      ctx.rotate(pose.heading + Math.PI / 2);
 
       const halfW = v.width * 0.5;
       const halfL = v.length * 0.5;
@@ -1450,8 +2425,11 @@ function drawSelectedVehicleReticleAndLinks(
   ctx: CanvasRenderingContext2D,
   sel: Vehicle,
   vMap: Map<number, Vehicle>,
-  pulseWave: number
+  pulseWave: number,
+  pose: RenderPose,
+  targetPose: RenderPose
 ): void {
+  writeInterpolatedPose(sel, pose);
   const drawLink = (
     targetId: number | undefined,
     color: string,
@@ -1460,8 +2438,9 @@ function drawSelectedVehicleReticleAndLinks(
     if (targetId == null || targetId === sel.id) return;
     const t = vMap.get(targetId);
     if (!t) return;
-    const dx = t.x - sel.x;
-    const dy = t.y - sel.y;
+    writeInterpolatedPose(t, targetPose);
+    const dx = targetPose.x - pose.x;
+    const dy = targetPose.y - pose.y;
     const dist = Math.hypot(dx, dy);
     if (dist < 0.5 || dist > 60) return;
 
@@ -1470,15 +2449,15 @@ function drawSelectedVehicleReticleAndLinks(
     ctx.lineWidth = 0.17;
     ctx.setLineDash(dash);
     ctx.beginPath();
-    ctx.moveTo(sel.x, sel.y);
-    ctx.lineTo(t.x, t.y);
+    ctx.moveTo(pose.x, pose.y);
+    ctx.lineTo(targetPose.x, targetPose.y);
     ctx.stroke();
     ctx.setLineDash([]);
 
     // Small target ring
     ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.arc(t.x, t.y, 0.34, 0, Math.PI * 2);
+    ctx.arc(targetPose.x, targetPose.y, 0.34, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   };
@@ -1497,7 +2476,7 @@ function drawSelectedVehicleReticleAndLinks(
   const arm = Math.min(1.1, Math.max(0.55, r * 0.36));
 
   ctx.save();
-  ctx.translate(sel.x, sel.y);
+  ctx.translate(pose.x, pose.y);
 
   const strokeCorners = () => {
     ctx.beginPath();
@@ -1541,7 +2520,8 @@ function drawScreenSpaceArchetypePills(
   vehicles: Vehicle[],
   focusedArchetype: DriverArchetype | null,
   selectedVehicleId: number | null,
-  posBuf: Float32Array
+  posBuf: Float32Array,
+  pose: RenderPose
 ): void {
   const allowAllByZoom = vp.pxPerMeter >= 5.2;
   if (!allowAllByZoom && focusedArchetype === null && selectedVehicleId === null) {
@@ -1564,7 +2544,8 @@ function drawScreenSpaceArchetypePills(
   // Draw selected vehicle first so its pill is guaranteed never to be culled by overlap
   const drawOnePill = (v: Vehicle, isSelected: boolean) => {
     if (!v.archetype) return;
-    const pt = worldToScreen(vp, v.x, v.y);
+    writeInterpolatedPose(v, pose);
+    const pt = worldToScreen(vp, pose.x, pose.y);
     if (pt.x < -30 || pt.x > vp.width + 30 || pt.y < -30 || pt.y > vp.height + 30) return;
 
     const footprintPx = Math.max(v.length, v.width) * 0.5 * vp.pxPerMeter;

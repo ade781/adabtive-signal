@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { IntersectionCanvas } from './canvas/IntersectionCanvas';
+import { GameplayBar, MapInteractionTool } from './components/GameplayBar';
+import { LabModal } from './components/LabModal';
 import { QuickSidebar } from './components/QuickSidebar';
 import { SettingsPage } from './components/SettingsPage';
 import { TelemetryStrip } from './components/TelemetryStrip';
@@ -7,12 +9,14 @@ import { TopBar } from './components/TopBar';
 import { DrawWorkspace } from './draw/DrawWorkspace';
 import { getArmGreenDuration } from './engine/constants';
 import { MAP_OVERLAY_PRESETS } from './engine/driverIntelligence';
+import { SCENARIO_CHALLENGES } from './engine/gameplayMetrics';
 import { MAP_CONTEXTS } from './engine/mapContextAI';
 import { cloneTopology, GIWANGAN_TOPOLOGY } from './engine/samplingBlueprints';
 import { DEFAULT_CONFIG, TrafficSimulation } from './engine/simulation';
 import { simConfigToTopology } from './engine/topologyBuilder';
 import { IntersectionTopology } from './engine/topologyTypes';
 import { DriverArchetype, MapOverlayLayers, SimConfig, SimSnapshot } from './engine/types';
+import { soundEngine } from './utils/soundEngine';
 
 export type AppView = 'simulator' | 'draw' | 'settings';
 
@@ -87,9 +91,18 @@ function AppContent() {
   }));
   const [focusedArchetype, setFocusedArchetype] = useState<DriverArchetype | null>(null);
   const [selectedVehicleId, setSelectedVehicleId] = useState<number | null>(null);
+  const [interactionTool, setInteractionTool] = useState<MapInteractionTool>('select');
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [isMuted, setIsMuted] = useState(() => soundEngine.isMuted());
+  const [activeChallengeId, setActiveChallengeId] = useState<string | null>(null);
+  const [labModal, setLabModal] = useState<{ open: boolean; tab: 'ab' | 'calibration' }>({
+    open: false,
+    tab: 'ab',
+  });
   const [isExporting, setIsExporting] = useState(false);
   const [exportStatus, setExportStatus] = useState<ExportStatus | null>(null);
   const exportTimerRef = useRef<number | null>(null);
+  const prevIncidentCountRef = useRef<number>(0);
 
   useEffect(() => {
     if (!running || activeView !== 'simulator') {
@@ -117,7 +130,26 @@ function AppContent() {
 
       if (now - lastUiSyncRef.current >= UI_THROTTLE_MS) {
         lastUiSyncRef.current = now;
-        setUiSnapshot(snapshotRef.current);
+        const snap = snapshotRef.current;
+        setUiSnapshot(snap);
+
+        // Drive contextual Web Audio feedback safely when unmuted
+        if (!soundEngine.isMuted()) {
+          soundEngine.updateRainAmbience(snap.stats.environment?.rainIntensity ?? 0);
+          if (snap.stats.emergencyPreemption?.active) {
+            soundEngine.playSirenPulse();
+          }
+          const incCount = snap.stats.incidentCount ?? 0;
+          if (incCount > prevIncidentCountRef.current) {
+            soundEngine.playCollision();
+          }
+          prevIncidentCountRef.current = incCount;
+          if (snap.vehicles.some((v) => (v.frustration ?? 0) > 0.85 && v.speed < 1.2)) {
+            soundEngine.playHorn(0.6);
+          }
+        } else {
+          prevIncidentCountRef.current = snap.stats.incidentCount ?? 0;
+        }
       }
 
       rafId = requestAnimationFrame(tick);
@@ -168,11 +200,121 @@ function AppContent() {
 
   const handleReset = useCallback(() => {
     sim.reset();
+    prevIncidentCountRef.current = 0;
     setSelectedVehicleId(null);
     snapshotRef.current = sim.getSnapshot();
     setUiSnapshot(snapshotRef.current);
     setDrawTick((t) => t + 1);
   }, [sim]);
+
+  const syncAfterAction = useCallback(() => {
+    snapshotRef.current = sim.getSnapshot();
+    setUiSnapshot(snapshotRef.current);
+    setInspectorConfig(snapshotRef.current.config);
+    setDrawTick((t) => t + 1);
+  }, [sim]);
+
+  const handleSpawnEmergency = useCallback(
+    (armId?: string) => {
+      const ok = sim.spawnEmergencyVehicle(armId, 'ambulance');
+      soundEngine.playClick();
+      if (ok) {
+        soundEngine.playSirenPulse();
+        showExportToast({ type: 'success', message: 'Ambulans darurat diluncurkan (preemption aktif)' });
+      } else {
+        showExportToast({ type: 'warning', message: 'Lengan sedang padat, coba sesaat lagi' });
+      }
+      syncAfterAction();
+    },
+    [sim, syncAfterAction]
+  );
+
+  const handleTriggerPelican = useCallback(() => {
+    sim.triggerPelicanCrossing();
+    soundEngine.playClick();
+    showExportToast({ type: 'success', message: 'Gelombang pejalan kaki Pelican diaktifkan' });
+    syncAfterAction();
+  }, [sim, syncAfterAction]);
+
+  const handleClearHazards = useCallback(() => {
+    sim.clearUserRoadwork();
+    sim.clearIncidents();
+    soundEngine.playClick();
+    showExportToast({ type: 'success', message: 'Hambatan galian & insiden dibersihkan' });
+    syncAfterAction();
+  }, [sim, syncAfterAction]);
+
+  const handleToggleMute = useCallback(() => {
+    const nextMuted = soundEngine.toggleMute();
+    setIsMuted(nextMuted);
+    if (!nextMuted) {
+      soundEngine.playClick();
+      soundEngine.updateRainAmbience(snapshotRef.current.stats.environment?.rainIntensity ?? 0);
+    }
+  }, []);
+
+  const handleSelectChallenge = useCallback(
+    (id: string | null) => {
+      setActiveChallengeId(id);
+      if (id) {
+        const ch = SCENARIO_CHALLENGES.find((c) => c.id === id);
+        if (ch) {
+          sim.updateConfig({
+            ...ch.patch,
+            armGreenDurations: undefined,
+            customTopology: ch.patch.customTopology ? cloneTopology(ch.patch.customTopology) : undefined,
+          });
+        }
+      }
+      sim.setActiveChallenge(id);
+      sim.reset();
+      prevIncidentCountRef.current = 0;
+      setSelectedVehicleId(null);
+      setRunning(true);
+      soundEngine.playClick();
+      syncAfterAction();
+    },
+    [sim, syncAfterAction]
+  );
+
+  const handleMapAction = useCallback(
+    (action: { tool: 'roadwork' | 'emergency' | 'signal'; worldX: number; worldY: number; armId?: string }) => {
+      if (action.tool === 'roadwork') {
+        const res = sim.toggleRoadworkAt(action.worldX, action.worldY);
+        soundEngine.playClick();
+        showExportToast({
+          type: res ? 'warning' : 'success',
+          message: res ? 'Galian jalan dipasang di lajur' : 'Galian jalan dihapus',
+        });
+        syncAfterAction();
+      } else if (action.tool === 'signal') {
+        if (action.armId) {
+          sim.overrideSignalToArm(action.armId);
+          soundEngine.playClick();
+          showExportToast({
+            type: 'success',
+            message: `Override lampu ke lengan ${action.armId}`,
+          });
+          syncAfterAction();
+        }
+      } else if (action.tool === 'emergency') {
+        const topo = sim.getCompiledTopology();
+        let closestArm: string | undefined;
+        let bestDist = Infinity;
+        for (const aId of topo.armOrder) {
+          const g = topo.armsById[aId];
+          if (!g) continue;
+          const d = Math.hypot(action.worldX - g.signalPos.x, action.worldY - g.signalPos.y);
+          if (d < bestDist) {
+            bestDist = d;
+            closestArm = aId;
+          }
+        }
+        handleSpawnEmergency(closestArm);
+      }
+    },
+    [sim, syncAfterAction, handleSpawnEmergency]
+  );
 
   const handleSimulateTopology = useCallback(
     (topology: IntersectionTopology) => {
@@ -338,7 +480,14 @@ function AppContent() {
     onSelectArchetype: handleSelectArchetype,
     selectedVehicleId,
     onSelectVehicle: handleSelectVehicle,
+    interactionTool,
+    onMapAction: handleMapAction,
+    showDiagnostics,
   };
+
+  const hasActiveHazards =
+    (uiSnapshot.sideFrictionZones?.some((z) => z.isUserPlaced) ?? false) ||
+    (uiSnapshot.stats.activeIncidentCount ?? 0) > 0;
 
   return (
     <div className="min-h-screen lg:h-screen w-full flex flex-col bg-slate-50 text-slate-900 overflow-x-hidden">
@@ -390,7 +539,26 @@ function AppContent() {
       )}
 
       {activeView === 'simulator' && (
-        <main className="flex-1 min-h-0 p-2.5 flex flex-col gap-2.5 overflow-y-auto">
+        <main className="flex-1 min-h-0 p-2.5 flex flex-col gap-2 overflow-y-auto">
+          <GameplayBar
+            activeTool={interactionTool}
+            onSelectTool={setInteractionTool}
+            onSpawnEmergency={() => handleSpawnEmergency()}
+            onTriggerPelican={handleTriggerPelican}
+            onClearHazards={handleClearHazards}
+            hasActiveHazards={hasActiveHazards}
+            showDiagnostics={showDiagnostics}
+            onToggleDiagnostics={() => setShowDiagnostics((d) => !d)}
+            isMuted={isMuted}
+            onToggleMute={handleToggleMute}
+            onOpenLab={(tab) => setLabModal({ open: true, tab })}
+            gameplay={uiSnapshot.stats.gameplay}
+            activeChallengeId={activeChallengeId}
+            onSelectChallenge={handleSelectChallenge}
+            nearMissCount={uiSnapshot.stats.nearMissCount}
+            incidentCount={uiSnapshot.stats.incidentCount}
+          />
+
           <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-2.5">
             <div className="flex-1 min-h-[360px] min-w-0">
               <IntersectionCanvas {...sharedCanvasProps} />
@@ -412,6 +580,14 @@ function AppContent() {
           />
         </main>
       )}
+
+      <LabModal
+        open={labModal.open}
+        initialTab={labModal.tab}
+        onClose={() => setLabModal((prev) => ({ ...prev, open: false }))}
+        config={inspectorConfig}
+        phaseHistory={uiSnapshot.stats.phaseHistory}
+      />
 
       {exportStatus && (
         <div

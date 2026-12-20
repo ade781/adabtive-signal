@@ -350,3 +350,41 @@ export function pickNextPhaseAdaptive(
   if (starvedIndex !== -1) return starvedIndex;
   return bestScore > 0 ? bestIndex : fallbackIndex;
 }
+
+export interface EmergencyArmInfo {
+  armId: string;
+  vehicleId: number;
+  kind: 'ambulance' | 'fire';
+  etaSec: number;
+}
+
+/**
+ * Finds the closest approaching emergency vehicle (ambulance / fire truck)
+ * not yet exited so traffic signals can trigger safe yellow+all-red preemption.
+ */
+export function findEmergencyArm(vehicles: readonly SimVehicle[]): EmergencyArmInfo | null {
+  let best: EmergencyArmInfo | null = null;
+  let bestEta = Infinity;
+
+  for (let i = 0; i < vehicles.length; i++) {
+    const v = vehicles[i];
+    if (!v.isEmergency || v.hasExitedIntersection || v.isSlipLane || v.isUTurn) continue;
+    if (v.inIncidentId !== undefined) continue;
+    if (v.distanceAlongPath >= v.exitLineDist) continue;
+    const distToStop = Math.max(0, v.stopLineDist - (v.distanceAlongPath + v.length * 0.5));
+    if (distToStop > 85) continue;
+    const estSpeed = Math.max(v.speed, v.maxSpeed * 0.55, 6.0);
+    const etaSec = distToStop / estSpeed;
+    if (etaSec < bestEta) {
+      bestEta = etaSec;
+      best = {
+        armId: v.originArm,
+        vehicleId: v.id,
+        kind: v.emergencyKind ?? 'ambulance',
+        etaSec: +etaSec.toFixed(1),
+      };
+    }
+  }
+
+  return best;
+}

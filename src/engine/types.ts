@@ -109,10 +109,108 @@ export interface SimConfig {
   environment?: EnvironmentConfig; // Time-of-Day demand curve + Weather physics
   customTopology?: IntersectionTopology; // Optional custom topology created in Draw page or Giwangan blueprint
 
+  // Driver Intelligence v2 extended config toggles for the 12-idea realism & gameplay suite
+  pedestriansEnabled?: boolean;  // Zebra cross & pelican crossing pedestrians (default true)
+  sideFrictionEnabled?: boolean; // Angkot/bus ngetem stops & curbside friction (default true)
+  emergencyEnabled?: boolean;    // Occasional ambulance/fire truck with signal preemption (default true)
+  incidentsEnabled?: boolean;    // Near-miss TTC & rare fender-bender/breakdown lane blocks (default true)
+  articulationEnabled?: boolean; // Articulated trailer hitch physics for heavy vehicles (default true)
+  fixedTimestepHz?: number;      // Deterministic physics rate (default 60)
+
   // Optional scenario metadata for Excel evaluation report & landmark rendering
   environmentId?: string;
   scenarioName?: string;
   scenarioNotes?: string;
+}
+
+export type LosGrade = 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
+
+export interface Pedestrian {
+  id: number;
+  armId: string;
+  x: number;
+  y: number;
+  heading: number;
+  speed: number;
+  crossingSide: 'in' | 'out';
+  state: 'waiting' | 'crossing' | 'done';
+  isJaywalking?: boolean;
+  waitTime: number;
+}
+
+export interface SideFrictionZone {
+  id: number;
+  armId: string;
+  laneIndex: number;
+  distanceAlongPath: number;
+  x: number;
+  y: number;
+  heading: number;
+  width: number;
+  length: number;
+  kind: 'angkot-stop' | 'roadwork' | 'parked';
+  remainingSec: number;
+  isUserPlaced?: boolean;
+  label?: string;
+}
+
+export interface IncidentEvent {
+  id: number;
+  x: number;
+  y: number;
+  heading: number;
+  armId: string;
+  vehicleIds: number[];
+  severity: 'fender-bender' | 'breakdown';
+  remainingSec: number;
+  radius: number;
+  resolved: boolean;
+}
+
+export interface EmergencyPreemptionState {
+  active: boolean;
+  armId: string | null;
+  vehicleId: number | null;
+  kind?: 'ambulance' | 'fire';
+  etaSec?: number;
+}
+
+export interface GameplayMetrics {
+  losGrade: LosGrade;
+  safetyScore: number;      // 0..100
+  efficiencyScore: number;  // 0..100
+  ecoScore: number;         // 0..100
+  overallScore: number;     // 0..100
+  fuelLitersEst: number;
+  co2KgEst: number;
+  stopGoEvents: number;
+  challengeId?: string | null;
+  challengeLabel?: string;
+  challengeTimeLeft?: number;
+  challengeCompleted?: boolean;
+  challengePassed?: boolean;
+  challengeSummary?: string;
+}
+
+export interface GroundTruthObservation {
+  label: string;
+  perPhaseMotor: number;
+  perPhaseCar: number;
+  perPhaseHeavy: number;
+  avgWaitSec?: number;
+}
+
+export interface GroundTruthResult {
+  simAvgMotor: number;
+  simAvgCar: number;
+  simAvgHeavy: number;
+  simAvgTotal: number;
+  obsTotal: number;
+  maeTotal: number;
+  mapePct: number;
+  rmseTotal: number;
+  accuracyPct: number;
+  rating: 'Excellent' | 'Good' | 'Fair' | 'Needs Calibration';
 }
 
 export interface Point2D {
@@ -175,6 +273,22 @@ export interface Vehicle {
   rhkAnticipating?: boolean;
   svoAngle?: number;
   intentTag?: VehicleIntentTag;
+  // 12-idea physics, articulation, emergency, & constraint diagnostics
+  prevX?: number;
+  prevY?: number;
+  prevHeading?: number;
+  wheelAngle?: number;
+  leanAngle?: number;
+  trailerX?: number;
+  trailerY?: number;
+  trailerHeading?: number;
+  trailerLength?: number;
+  isEmergency?: boolean;
+  emergencyKind?: 'ambulance' | 'fire';
+  lockReason?: string;
+  blockerId?: number;
+  ttcMin?: number;
+  inIncidentId?: number;
 }
 
 export interface PhaseRecord {
@@ -264,6 +378,15 @@ export interface SimStats {
   yellowBoxHoldCount?: number;
   reverseRecoveryCount?: number;
   markingCrossCount?: number;
+  nearMissCount?: number;
+  incidentCount?: number;
+  activeIncidentCount?: number;
+  pedestriansCrossedCount?: number;
+  activePedestrianCount?: number;
+  activeSideFrictionCount?: number;
+  emergencyServedCount?: number;
+  emergencyPreemption?: EmergencyPreemptionState;
+  gameplay?: GameplayMetrics;
   driverStats?: Record<DriverArchetype, ArchetypeStat>;
   environment?: EnvironmentTelemetry;
   phaseHistory: PhaseRecord[];   // newest first
@@ -276,4 +399,7 @@ export interface SimSnapshot {
   vehicles: Vehicle[];
   stats: SimStats;
   frictionGrid?: FrictionHeatmapSnapshot;
+  pedestrians?: Pedestrian[];
+  sideFrictionZones?: SideFrictionZone[];
+  incidents?: IncidentEvent[];
 }

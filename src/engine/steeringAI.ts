@@ -798,7 +798,9 @@ function resampleVehiclePose(v: SimVehicle): void {
     v.distanceAlongPath,
     v.lateralOffset,
     v.isReversing ? -v.lateralVelocity : v.lateralVelocity,
-    v.speed
+    v.speed,
+    WHEELBASE_BY_CLASS[v.vClass],
+    v.vClass
   );
   v.x = pt.x;
   v.y = pt.y;
@@ -807,14 +809,15 @@ function resampleVehiclePose(v: SimVehicle): void {
 
 /**
  * Post-step symmetric lateral separation helper for same-arm pre-stop vehicles with longitudinal overlap.
- * Gently nudges overlapping parallel vehicles apart within approach carriageway bounds.
+ * Smoothly nudges overlapping parallel vehicles apart within approach carriageway bounds.
  */
 export function enforceParallelLateralSeparation(
   vehicles: SimVehicle[],
   lw: number,
   armsById: Record<string, CompiledArmGeometry>,
   spatialHash: SpatialHashGrid,
-  queryBuf: SimVehicle[]
+  queryBuf: SimVehicle[],
+  maxPushPerStep = 0.1
 ): void {
   if (vehicles.length < 2) return;
 
@@ -862,7 +865,8 @@ export function enforceParallelLateralSeparation(
         if (latSep >= reqSep) continue;
 
         const deficit = reqSep - latSep;
-        const targetPush = Math.min(deficit, 0.36);
+        const pushCap = Number.isFinite(maxPushPerStep) && maxPushPerStep > 0 ? maxPushPerStep : deficit;
+        const targetPush = Math.min(deficit, pushCap);
 
         const aIsLower =
           latA < latB - 1e-4 ||
@@ -893,13 +897,17 @@ export function enforceParallelLateralSeparation(
 
         if (Math.abs(shiftA) > 1e-5) {
           a.lateralOffset += shiftA;
-          if (Math.sign(a.lateralVelocity) !== Math.sign(shiftA)) a.lateralVelocity = 0;
+          if (Math.sign(a.lateralVelocity) !== Math.sign(shiftA)) {
+            a.lateralVelocity = Number.isFinite(maxPushPerStep) ? a.lateralVelocity * 0.35 : 0;
+          }
           resampleVehiclePose(a);
           anyAdjusted = true;
         }
         if (Math.abs(shiftB) > 1e-5) {
           b.lateralOffset += shiftB;
-          if (Math.sign(b.lateralVelocity) !== Math.sign(shiftB)) b.lateralVelocity = 0;
+          if (Math.sign(b.lateralVelocity) !== Math.sign(shiftB)) {
+            b.lateralVelocity = Number.isFinite(maxPushPerStep) ? b.lateralVelocity * 0.35 : 0;
+          }
           resampleVehiclePose(b);
           anyAdjusted = true;
         }
