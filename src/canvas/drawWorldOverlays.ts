@@ -6,6 +6,7 @@ import {
   FrictionHeatmapSnapshot,
   IncidentEvent,
   Pedestrian,
+  RoadMicroHazard,
   SideFrictionZone,
   SimSnapshot,
   Vehicle,
@@ -298,7 +299,62 @@ export function drawInductiveDetectorLoops(
 }
 
 /**
- * Ide #7: Side Friction Zones — angkot ngetem stops, parked cars, and roadwork barricades.
+ * Road surface micro-hazards: potholes (lubang), puddles (genangan), and speed bumps (polisi tidur).
+ * Zero shadowBlur for locked 60 FPS rendering.
+ */
+export function drawMicroHazards(
+  ctx: CanvasRenderingContext2D,
+  hazards: RoadMicroHazard[]
+): void {
+  for (let i = 0; i < hazards.length; i++) {
+    const hz = hazards[i];
+    ctx.save();
+    ctx.translate(hz.x, hz.y);
+    ctx.rotate(hz.heading + Math.PI / 2);
+
+    if (hz.kind === 'speed-bump') {
+      const halfW = hz.radius;
+      const halfL = 0.42;
+      ctx.fillStyle = '#1E293B';
+      ctx.fillRect(-halfW, -halfL, halfW * 2, halfL * 2);
+      ctx.fillStyle = '#FACC15';
+      const stripeW = 0.65;
+      for (let x = -halfW + 0.1; x < halfW - 0.15; x += stripeW * 1.8) {
+        ctx.fillRect(x, -halfL + 0.06, Math.min(stripeW, halfW - x), halfL * 2 - 0.12);
+      }
+    } else if (hz.kind === 'puddle') {
+      ctx.fillStyle = 'rgba(14, 165, 233, 0.24)';
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.42)';
+      ctx.lineWidth = 0.08;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, hz.radius * 0.92, hz.radius * 1.15, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(224, 242, 254, 0.28)';
+      ctx.beginPath();
+      ctx.ellipse(-hz.radius * 0.22, -hz.radius * 0.25, hz.radius * 0.36, hz.radius * 0.22, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Pothole: dark cracked asphalt recess
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+      ctx.strokeStyle = 'rgba(100, 116, 139, 0.55)';
+      ctx.lineWidth = 0.09;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, hz.radius * 1.05, hz.radius * 0.85, 0.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.78)';
+      ctx.beginPath();
+      ctx.ellipse(hz.radius * 0.08, 0.04, hz.radius * 0.58, hz.radius * 0.46, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+}
+
+/**
+ * Side Friction Zones — parked vehicles and roadwork barricades.
  */
 export function drawSideFrictionZones(
   ctx: CanvasRenderingContext2D,

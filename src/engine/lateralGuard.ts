@@ -80,12 +80,13 @@ export function isLateralMoveSafeAgainstNeighbors(
         const sumHalfW = myYawHalfW + effYawedHalfWidth(other, other.lateralVelocity);
         const tightParallelMotorPivot =
           v.vClass === 'motor' &&
-          v.speed < 2.2 &&
+          v.speed < 1.2 &&
           !returningAcrossCenter &&
           (!v.overtakeState || v.overtakeState === 'none') &&
           !v.crossingMarking &&
-          Math.abs(other.distanceAlongPath - v.distanceAlongPath) < (v.length + other.length) * 0.5 + 0.35 &&
-          Math.abs(curGlobalLat - otherG) < sumHalfW + 0.24;
+          Math.abs(other.distanceAlongPath - v.distanceAlongPath) < (v.length + other.length) * 0.5 + 0.2 &&
+          Math.abs(curGlobalLat - otherG) < sumHalfW + 0.08 &&
+          Math.abs(candGlobalLat - otherG) < Math.abs(curGlobalLat - otherG);
 
         if (
           tightParallelMotorPivot ||

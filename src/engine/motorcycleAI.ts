@@ -10,6 +10,7 @@ export interface MotorcycleCorridorScore {
   targetLane: number;
   isRhkPacking: boolean;
   crossingMarking: boolean;
+  stagingAngle: number; // radians angled fan-out heading bias at red light
 }
 
 export interface EvaluateMotorcycleCorridorParams {
@@ -181,7 +182,7 @@ export function evaluateMotorcycleCorridorTarget(
   const myTargetLat = getGlobalLat(v.laneIndex, v.targetLateralOffset, armLw, laneCenters);
   const myEffW = effClearanceWidth(v);
 
-  // Past stop line: only pull back if straddling near centerline; never weave inside intersection box.
+  // If past stop line, only pull back if straddling near centerline; never weave inside intersection box.
   if (v.distanceAlongPath >= v.stopLineDist) {
     if (myGlobalLat < halfMedian + 0.44) {
       const safeLat = Math.max(halfMedian + 0.44, myLaneCenter);
@@ -190,6 +191,7 @@ export function evaluateMotorcycleCorridorTarget(
         targetLane: v.laneIndex,
         isRhkPacking: false,
         crossingMarking: false,
+        stagingAngle: 0,
       };
     }
     return null;
@@ -352,6 +354,7 @@ export function evaluateMotorcycleCorridorTarget(
       targetLane: v.laneIndex,
       isRhkPacking: false,
       crossingMarking: false,
+      stagingAngle: 0,
     };
   }
 
@@ -366,6 +369,7 @@ export function evaluateMotorcycleCorridorTarget(
       targetLane: v.laneIndex,
       isRhkPacking: false,
       crossingMarking: false,
+      stagingAngle: 0,
     };
   }
 
@@ -406,6 +410,7 @@ export function evaluateMotorcycleCorridorTarget(
       targetLane: v.laneIndex,
       isRhkPacking: false,
       crossingMarking: false,
+      stagingAngle: 0,
     };
   }
 
@@ -516,8 +521,8 @@ export function evaluateMotorcycleCorridorTarget(
   }
   gutterBuf.push(halfMedian + armInWidth - 0.52);
 
-  // Sample across [minBound, maxBound] with ~0.65m spacing plus edges & lane centers.
-  for (let c = minBound; c <= maxBound + 1e-6; c += 0.65) {
+  // Continuous micro-slalom sampling (~0.32m spacing) across [minBound, maxBound] plus edges & lane centers.
+  for (let c = minBound; c <= maxBound + 1e-6; c += 0.32) {
     pushCandidate(c, minBound, maxBound);
   }
   pushCandidate(minBound, minBound, maxBound);
@@ -589,6 +594,7 @@ export function evaluateMotorcycleCorridorTarget(
     let heavyInnerPinch = false;
     let heavyOuterPinch = false;
     let courierDraftMatch = false;
+    let tandemStreamBonus = 0;
 
     if (clear) {
       for (let i = 0; i < sameArmCount; i++) {
@@ -620,13 +626,16 @@ export function evaluateMotorcycleCorridorTarget(
         } else if (other.longDiff > 0 && latOverlap) {
           const gap = other.longDiff - other.halfSumLen;
           if (needsMergeCheck) {
+            const creepingSlalom = v.speed < 3.0 && other.speed < 2.2;
             const minMergeGap =
               rhkActive && rhkComfortSpeed && other.speed < 1.5
-                ? Math.max(1.2, v.minGap + 0.4)
-                : 4.5;
+                ? Math.max(0.95, v.minGap + 0.2)
+                : creepingSlalom
+                  ? Math.max(1.35, v.minGap + 0.45)
+                  : 4.1;
             if (
               gap < minMergeGap ||
-              (v.speed > other.speed + 1.5 && gap < (v.speed - other.speed) * 1.4)
+              (v.speed > other.speed + 1.5 && gap < (v.speed - other.speed) * 1.35)
             ) {
               clear = false;
               break;
@@ -656,17 +665,20 @@ export function evaluateMotorcycleCorridorTarget(
           }
         }
 
+        // Tandem swarm follow-the-leader filtering: motorcycles naturally trail a lead bike carving a gap
         if (
-          traits.archetype === 'courier' &&
-          !courierDraftMatch &&
-          other.isCourierMotor &&
-          other.speed > 1.2 &&
-          other.longDiff > other.halfSumLen + 0.3 &&
-          other.longDiff < 16.0 &&
-          Math.abs(cand - other.lat) < 0.45 &&
-          (blockingLeader !== null || hasSlowLeaderAhead || Math.abs(other.lat - myLaneCenter) > 0.35)
+          !other.isHeavy &&
+          other.effW < 1.0 &&
+          other.longDiff > other.halfSumLen + 0.2 &&
+          other.longDiff < 14.0 &&
+          Math.abs(cand - other.lat) < 0.55 &&
+          (blockingLeader !== null || hasSlowLeaderAhead || rhkActive)
         ) {
-          courierDraftMatch = true;
+          const proximity = 1 - Math.max(0, other.longDiff - other.halfSumLen) / 14.0;
+          tandemStreamBonus = Math.max(tandemStreamBonus, (0.9 + 0.85 * proximity) * (other.isCourierMotor ? 1.25 : 1.0));
+          if (traits.archetype === 'courier' && other.isCourierMotor && other.speed > 1.2) {
+            courierDraftMatch = true;
+          }
         }
 
         if (other.isHeavy) {
@@ -755,7 +767,15 @@ export function evaluateMotorcycleCorridorTarget(
     }
 
     if (courierDraftMatch) {
-      score += 0.8;
+      score += 0.9;
+    }
+    if (tandemStreamBonus > 0) {
+      score += tandemStreamBonus;
+    }
+    // Red-light fan-out bonus: encourage packing laterally into open side wings near stop line
+    if (rhkActive && distToStop < 11.0 && (frontRowBusy || secondRowBusy)) {
+      const wingSpread = Math.abs(cand - myLaneCenter);
+      score += Math.min(1.4, wingSpread * 0.65) * traits.rhkFrontBias;
     }
 
     if (Math.abs(cand - myGlobalLat) < 0.35) {
@@ -805,8 +825,17 @@ export function evaluateMotorcycleCorridorTarget(
   const targetLane = resolveTargetLane(bestCand, v, inLanes, halfMedian, armLw, armGeom, topology);
   const abortStaleTarget =
     Math.abs(myTargetLat - myGlobalLat) > 0.35 && Math.abs(bestCand - myTargetLat) > 0.35;
-  if (Math.abs(bestCand - myGlobalLat) <= 0.2 && targetLane === v.laneIndex && !abortStaleTarget) {
+  if (Math.abs(bestCand - myGlobalLat) <= 0.14 && targetLane === v.laneIndex && !abortStaleTarget) {
     return null;
+  }
+
+  // Red-light angled fan-out staging (±5..12 deg heading bias ready to launch & funnel)
+  let stagingAngle = 0;
+  if (rhkActive && distToStop < 10.5 && v.speed < 2.2) {
+    const roadMid = halfMedian + armInWidth * 0.5;
+    const fanSign = bestCand > roadMid + 0.25 ? -1 : bestCand < roadMid - 0.25 ? 1 : v.turn === 'left' ? -1 : v.turn === 'right' ? 1 : 0;
+    const spreadFrac = Math.min(1, Math.abs(bestCand - roadMid) / Math.max(1.2, armInWidth * 0.45));
+    stagingAngle = fanSign * (0.08 + 0.11 * spreadFrac); // ~4.6..10.9 deg
   }
 
   return {
@@ -814,6 +843,7 @@ export function evaluateMotorcycleCorridorTarget(
     targetLane,
     isRhkPacking: rhkActive,
     crossingMarking: bestCand < halfMedian + 0.18 || bestCand > halfMedian + armInWidth - 0.18,
+    stagingAngle,
   };
 }
 

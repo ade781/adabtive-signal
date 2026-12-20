@@ -406,6 +406,18 @@ export function trySpawnOneInSim(ctx: SpawnContext, vClass: VehicleClass): boole
                 : ctx.rng() * 14;
     const svoAngle = (svoDeg * Math.PI) / 180;
     const isConnected = ctx.rng() < (ctx.config.connectedVehicleRatio ?? 0);
+    const loadFactor =
+      vClass === 'heavy'
+        ? 0.85 + ctx.rng() * 0.6 // 0.85 (kosong) .. 1.45 (truk tua/muatan berat)
+        : 1.0;
+    const discImp = Math.max(0.25, 1.35 - discipline.discipline);
+    const blinkerRoll = ctx.rng();
+    const blinkerBehavior: 'normal' | 'late' | 'forget' =
+      blinkerRoll < traits.forgetBlinkerProb * discImp
+        ? 'forget'
+        : blinkerRoll < (traits.forgetBlinkerProb + traits.lateBlinkerProb) * discImp
+          ? 'late'
+          : 'normal';
 
     ctx.vehicles.push({
       id: ctx.nextId(),
@@ -478,6 +490,19 @@ export function trySpawnOneInSim(ctx: SpawnContext, vClass: VehicleClass): boole
       prevHeading: startPt.heading,
       wheelAngle: 0,
       leanAngle: 0,
+      loadFactor,
+      clutchProgress: 1.0,
+      wobblePhase: ctx.rng() * Math.PI * 2,
+      yawLagVel: 0,
+      stagingAngle: 0,
+      hornCooldown: 0,
+      flashActiveTimer: 0,
+      blinkerBehavior,
+      hesitationTimer: 0,
+      inchingActive: false,
+      earlyStartActive: false,
+      straddleOffset: 0,
+      hazardAvoidOffset: 0,
       lockReason: 'Melaju Bebas',
       hasExitedIntersection: false,
       waitingTime: 0,

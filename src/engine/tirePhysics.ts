@@ -102,7 +102,7 @@ function getGearSpec(vClass: VehicleClassLite): GearSpec {
 export function getVehicleMassKg(vClass: VehicleClassLite, loadFactor = 1.0): number {
   if (vClass === 'motor') return 180;
   if (vClass === 'car') return 1450;
-  const safeLoad = clamp(Number.isFinite(loadFactor) ? loadFactor : 1.0, 0.85, 1.35);
+  const safeLoad = clamp(Number.isFinite(loadFactor) ? loadFactor : 1.0, 0.85, 1.45);
   return 9500 * safeLoad;
 }
 
@@ -204,6 +204,7 @@ export function stepPowertrain(
     loadFactor?: number;
     throttle?: number;
     brake?: number;
+    clutchProgress?: number;
   },
   throttleReq: number,
   brakeReq: number,
@@ -217,7 +218,7 @@ export function stepPowertrain(
   const safeMaxSpeed = Math.max(2.0, Number.isFinite(v.maxSpeed) ? v.maxSpeed : 12.0);
   const loadFactor =
     v.vClass === 'heavy'
-      ? clamp(v.loadFactor !== undefined && Number.isFinite(v.loadFactor) ? v.loadFactor : 1.0, 0.85, 1.35)
+      ? clamp(v.loadFactor !== undefined && Number.isFinite(v.loadFactor) ? v.loadFactor : 1.0, 0.85, 1.45)
       : 1.0;
 
   const targetThrottle = clamp(Number.isFinite(throttleReq) ? throttleReq : 0, 0, 1);
@@ -273,11 +274,23 @@ export function stepPowertrain(
   const torqueCurve = clamp(1.0 - 0.85 * rpmDelta * rpmDelta, 0.62, 1.05);
   const gearRatio = spec.ratios[gear - 1];
 
-  // Drive acceleration (scaled by loadFactor for heavy trucks and brief shift torque drop)
+  // Smooth clutch-bite ramp at launch so starting from standstill feels weighted instead of snapping
+  let clutch = v.clutchProgress !== undefined && Number.isFinite(v.clutchProgress) ? clamp(v.clutchProgress, 0, 1) : 1.0;
+  if (safeSpeed < 0.15 && targetThrottle <= 0.05) {
+    clutch = 0.0;
+  } else if (safeSpeed < 2.8 && targetThrottle > 0.05) {
+    const engageRate = v.vClass === 'motor' ? 2.6 : v.vClass === 'heavy' ? 0.95 / loadFactor : 1.75;
+    clutch = clamp(clutch + engageRate * safeDt, 0.0, 1.0);
+  } else if (safeDt > 0) {
+    clutch = clamp(clutch + 3.0 * safeDt, 0.0, 1.0);
+  }
+  const clutchMult = safeSpeed < 2.8 ? 0.35 + 0.65 * (clutch * clutch * (3 - 2 * clutch)) : 1.0;
+
+  // Drive acceleration (scaled by loadFactor for heavy trucks, clutch bite, and brief shift torque drop)
   const shiftMult = shiftCooldown > 0 ? spec.shiftTorqueKeep : 1.0;
   const speedTaper = clamp(1.0 - Math.max(0, speedFrac - 0.82) * 3.2, 0.08, 1.0);
   const rawDriveAx =
-    (v.maxAccel / loadFactor) * throttle * gearRatio * torqueCurve * shiftMult * speedTaper;
+    (v.maxAccel / loadFactor) * throttle * gearRatio * torqueCurve * shiftMult * speedTaper * clutchMult;
 
   // Braking acceleration (comfort-scaled emergency braking capacity up to tire traction limit)
   const maxBrakeByClass = v.vClass === 'motor' ? 8.2 : v.vClass === 'heavy' ? 5.8 : 9.0;
@@ -301,6 +314,7 @@ export function stepPowertrain(
   v.shiftCooldown = shiftCooldown;
   v.throttle = throttle;
   v.brake = brake;
+  v.clutchProgress = clutch;
 
   return {
     ax,

@@ -87,6 +87,8 @@ export interface ConflictYieldDecision {
   speedCap: number;
   reason: 'none' | 'opposing-straight' | 'slip-merge' | 'uturn-yield' | 'yellow-box';
   targetId?: number;
+  /** True when vehicle performs nose-in creep (inching) negotiation at the conflict lip */
+  inching?: boolean;
 }
 
 const CRITICAL_GAP_BASE: Record<SimVehicle['vClass'], number> = {
@@ -333,11 +335,13 @@ export function evaluatePriorityConflictYield(
     (0.85 + 0.3 * discipline.discipline) *
     gapModifiers
   );
-  // In-box creeping: waiting right-turners inch carefully toward turning arc while watching oncoming stream
+  // In-box nose-in creep (inching): Indonesian-style assertive edge claiming while watching oncoming stream
+  const assertScale = 0.55 + 0.65 * vTraits.inchingAssertiveness;
   const creepOffset =
-    boxWait > 0.8 || frustration > 0.25
-      ? Math.min(1.35, boxWait * 0.24 + frustration * 0.75) * (0.6 + 0.4 * (1 - discipline.discipline))
+    boxWait > 0.45 || frustration > 0.2
+      ? Math.min(1.85, (boxWait * 0.34 + frustration * 0.85) * assertScale) * (0.65 + 0.4 * (1 - discipline.discipline))
       : 0;
+  let shouldInch = false;
 
   let closestYieldGap = Infinity;
   let closestTargetId: number | undefined;
@@ -424,6 +428,15 @@ export function evaluatePriorityConflictYield(
         if (gapToStaging < closestYieldGap) {
           closestYieldGap = Math.max(0.15, gapToStaging);
           closestTargetId = other.id;
+          // Nose-in inching when close to staging lip and waiting/assertive
+          if (
+            gapToStaging >= 0.15 &&
+            gapToStaging < 1.8 &&
+            distOtherToConflict > 7.5 &&
+            (boxWait >= 0.5 || vTraits.inchingAssertiveness >= 0.65)
+          ) {
+            shouldInch = true;
+          }
         }
       }
     }
@@ -433,9 +446,10 @@ export function evaluatePriorityConflictYield(
     return {
       shouldYield: true,
       yieldGap: closestYieldGap,
-      speedCap: 6.2,
+      speedCap: shouldInch ? Math.max(0.55, Math.min(1.0, 0.5 + 0.45 * vTraits.inchingAssertiveness)) : 6.2,
       reason: 'opposing-straight',
       targetId: closestTargetId,
+      inching: shouldInch,
     };
   }
 

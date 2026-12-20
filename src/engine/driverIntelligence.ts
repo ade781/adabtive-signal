@@ -73,6 +73,14 @@ export interface DriverCognitiveTraits {
   ltorGapMult: number;
   undividedLateralBias: number; // + toward outer curb (defensive), - toward centerline (peek/aggressive)
   curbLaneAffinity: number;     // > 1 prefers outer left LHT lane (e.g. BUS)
+  // Gameplay & Indonesian road-user psychology traits
+  lateBlinkerProb: number;
+  forgetBlinkerProb: number;
+  lateLaneDiveProb: number;
+  hornUseTendency: number;
+  hornYieldSens: number;
+  inchingAssertiveness: number;
+  earlyStartPropensity: number;
 }
 
 export const ARCHETYPE_ORDER: readonly DriverArchetype[] = [
@@ -164,6 +172,13 @@ export const ARCHETYPE_TRAITS: Readonly<Record<DriverArchetype, DriverCognitiveT
     ltorGapMult: 1.22,
     undividedLateralBias: 0.16,
     curbLaneAffinity: 1.25,
+    lateBlinkerProb: 0.04,
+    forgetBlinkerProb: 0.02,
+    lateLaneDiveProb: 0.02,
+    hornUseTendency: 0.1,
+    hornYieldSens: 0.92,
+    inchingAssertiveness: 0.28,
+    earlyStartPropensity: 0.02,
   },
   commuter: {
     archetype: 'commuter',
@@ -220,6 +235,13 @@ export const ARCHETYPE_TRAITS: Readonly<Record<DriverArchetype, DriverCognitiveT
     ltorGapMult: 1.0,
     undividedLateralBias: 0.04,
     curbLaneAffinity: 1.0,
+    lateBlinkerProb: 0.18,
+    forgetBlinkerProb: 0.08,
+    lateLaneDiveProb: 0.14,
+    hornUseTendency: 0.36,
+    hornYieldSens: 0.65,
+    inchingAssertiveness: 0.56,
+    earlyStartPropensity: 0.16,
   },
   hurried: {
     archetype: 'hurried',
@@ -276,6 +298,13 @@ export const ARCHETYPE_TRAITS: Readonly<Record<DriverArchetype, DriverCognitiveT
     ltorGapMult: 0.82,
     undividedLateralBias: -0.14,
     curbLaneAffinity: 0.6,
+    lateBlinkerProb: 0.34,
+    forgetBlinkerProb: 0.22,
+    lateLaneDiveProb: 0.42,
+    hornUseTendency: 0.78,
+    hornYieldSens: 0.26,
+    inchingAssertiveness: 0.86,
+    earlyStartPropensity: 0.46,
   },
   courier: {
     archetype: 'courier',
@@ -332,6 +361,13 @@ export const ARCHETYPE_TRAITS: Readonly<Record<DriverArchetype, DriverCognitiveT
     ltorGapMult: 0.8,
     undividedLateralBias: -0.08,
     curbLaneAffinity: 0.85,
+    lateBlinkerProb: 0.32,
+    forgetBlinkerProb: 0.2,
+    lateLaneDiveProb: 0.48,
+    hornUseTendency: 0.62,
+    hornYieldSens: 0.38,
+    inchingAssertiveness: 0.82,
+    earlyStartPropensity: 0.52,
   },
   transit: {
     archetype: 'transit',
@@ -388,6 +424,13 @@ export const ARCHETYPE_TRAITS: Readonly<Record<DriverArchetype, DriverCognitiveT
     ltorGapMult: 1.24,
     undividedLateralBias: 0.14,
     curbLaneAffinity: 1.6, // Strong Halte / outer-lane preference
+    lateBlinkerProb: 0.12,
+    forgetBlinkerProb: 0.05,
+    lateLaneDiveProb: 0.04,
+    hornUseTendency: 0.44,
+    hornYieldSens: 0.72,
+    inchingAssertiveness: 0.52,
+    earlyStartPropensity: 0.05,
   },
   logistics: {
     archetype: 'logistics',
@@ -444,6 +487,13 @@ export const ARCHETYPE_TRAITS: Readonly<Record<DriverArchetype, DriverCognitiveT
     ltorGapMult: 1.18,
     undividedLateralBias: 0.1,
     curbLaneAffinity: 1.35,
+    lateBlinkerProb: 0.14,
+    forgetBlinkerProb: 0.06,
+    lateLaneDiveProb: 0.05,
+    hornUseTendency: 0.5,
+    hornYieldSens: 0.55,
+    inchingAssertiveness: 0.48,
+    earlyStartPropensity: 0.04,
   },
 };
 

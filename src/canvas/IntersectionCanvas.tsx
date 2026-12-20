@@ -32,6 +32,7 @@ import {
   drawRainTireSpray,
   drawScreenSpaceArchetypePills,
   drawSelectedLockTag,
+  drawMicroHazards,
   drawSideFrictionZones,
   drawSkidMarks,
   drawVectorCompassFallback,
@@ -833,7 +834,12 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
     // 1b. Ide #12: Fading tire skid marks on asphalt (below vehicles)
     drawSkidMarks(ctx, skidBuf, simTime);
 
-    // 1c. Ide #7: Side Friction Zones (angkot-stop, parked, roadwork)
+    // 1b-2. Road surface micro-hazards (potholes, puddles, speed bumps)
+    if (snap.microHazards && snap.microHazards.length > 0) {
+      drawMicroHazards(ctx, snap.microHazards);
+    }
+
+    // 1c. Side Friction Zones (parked vehicles, user-placed roadwork cones)
     if (snap.sideFrictionZones && snap.sideFrictionZones.length > 0) {
       drawSideFrictionZones(ctx, snap.sideFrictionZones, blinkOn, sunShadow);
     }

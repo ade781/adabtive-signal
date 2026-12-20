@@ -218,6 +218,8 @@ export function updateMotorcycleLean(
     lateralVelocity: number;
     steerAngle?: number;
     leanAngle?: number;
+    wobblePhase?: number;
+    stagingAngle?: number;
   },
   dt: number
 ): number {
@@ -242,9 +244,20 @@ export function updateMotorcycleLean(
   const aLatVel = latVel * 3.2;
   const rawTarget = Math.atan((aLatSteer + aLatVel) / GRAVITY);
 
-  // Subtle low-speed weave damping when creeping or stopped.
+  // Subtle low-speed balance wobble (0.2..3.0 m/s) so creeping bikes feel alive, not rail-gliding.
+  let wobbleLean = 0;
+  if (speed >= 0.2 && speed < 3.2) {
+    const phase = (v.wobblePhase ?? 0) + clampedDt * (3.8 + speed * 0.9);
+    v.wobblePhase = phase > TWO_PI ? phase - TWO_PI : phase;
+    const amp = (1 - Math.abs(speed - 1.3) / 1.9);
+    wobbleLean = Math.sin(phase) * 0.055 * clamp(amp, 0, 1);
+  }
+
+  // Subtle ready-to-launch lean tilt when angled in red-light fan-out staging.
+  const stageBias = speed < 0.8 && v.stagingAngle ? clamp(v.stagingAngle * 0.35, -0.08, 0.08) : 0;
+
   const speedScale = clamp(speed / 2.5, 0.12, 1.0);
-  const targetLean = clamp(rawTarget * speedScale, -MAX_MOTOR_LEAN_RAD, MAX_MOTOR_LEAN_RAD);
+  const targetLean = clamp(rawTarget * speedScale + wobbleLean + stageBias, -MAX_MOTOR_LEAN_RAD, MAX_MOTOR_LEAN_RAD);
 
   // Critically damped exponential smoothing toward target lean angle.
   const stiffness = speed < 2.5 ? 7.5 : 10.5;
@@ -299,6 +312,8 @@ export function stepBicycle2D(
     impactTimer?: number;
     impactSpin?: number;
     lateralVelocity: number;
+    yawLagVel?: number;
+    wobblePhase?: number;
   },
   desiredSteer: number,
   axNet: number,
@@ -334,10 +349,17 @@ export function stepBicycle2D(
   );
   const maxSteerRate = v.vClass === 'motor' ? 4.2 : v.vClass === 'heavy' ? 1.55 : 2.65;
   const maxDeltaSteer = maxSteerRate * safeDt;
-  const wheelAngle =
+  const rawWheelAngle =
     safeDt > 0
       ? curWheel + clamp(targetSteer - curWheel, -maxDeltaSteer, maxDeltaSteer)
       : targetSteer;
+  // Subtle low-speed motorcycle handlebar balance wobble during creeping maneuvers
+  let wheelAngle = rawWheelAngle;
+  if (v.vClass === 'motor' && !v.isReversing && curSpeed >= 0.25 && curSpeed < 3.0) {
+    const wp = v.wobblePhase ?? 0;
+    const wAmp = 0.065 * clamp(1 - Math.abs(curSpeed - 1.2) / 1.8, 0, 1);
+    wheelAngle = clamp(rawWheelAngle + Math.sin(wp) * wAmp, -MAX_WHEEL_ANGLE, MAX_WHEEL_ANGLE);
+  }
 
   // Branch 1: Un-snapped free coasting & spinning during post-collision impact window
   if ((v.impactTimer ?? 0) > 0) {
@@ -431,7 +453,19 @@ export function stepBicycle2D(
   }
 
   const signedSpeed = v.isReversing ? -curSpeed : curSpeed;
-  const nextHeading = stepBicycleHeading(curHeading, effWheelAngle, signedSpeed, wheelbase, safeDt);
+  const targetHeading = stepBicycleHeading(curHeading, effWheelAngle, signedSpeed, wheelbase, safeDt);
+  // Subtle weight-transfer yaw lag on cars/heavy vehicles so rapid wheel snaps feel weighty
+  let nextHeading = targetHeading;
+  if (v.vClass !== 'motor' && safeDt > 1e-5) {
+    const desiredAngVel = wrapAngle(targetHeading - curHeading) / safeDt;
+    const lagTau = v.vClass === 'heavy' ? 11.0 : 18.0;
+    const prevAngVel = v.yawLagVel ?? desiredAngVel;
+    const smoothedAngVel = prevAngVel + (desiredAngVel - prevAngVel) * (1 - Math.exp(-lagTau * safeDt));
+    v.yawLagVel = smoothedAngVel;
+    nextHeading = wrapAngle(curHeading + smoothedAngVel * safeDt);
+  } else {
+    v.yawLagVel = 0;
+  }
   const angularVel = safeDt > 1e-5 ? clamp(wrapAngle(nextHeading - curHeading) / safeDt, -4.0, 4.0) : 0;
 
   // Integrate non-negative speed magnitude (reverse keeps heading inverted via signDir)

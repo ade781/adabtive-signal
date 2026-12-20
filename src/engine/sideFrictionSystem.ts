@@ -36,6 +36,7 @@ export interface FrictionZoneHit {
   zone: SideFrictionZone;
   gap: number;
   suggestShiftDir: 'right' | 'left' | null;
+  requiredShiftMeters: number; // 0.4..1.2m smooth partial straddle bypass
 }
 
 interface InternalZone {
@@ -156,6 +157,7 @@ export class SideFrictionSystem {
     zone: this.hitZoneScratch,
     gap: 0,
     suggestShiftDir: null,
+    requiredShiftMeters: 0,
   };
 
   public reset(): void {
@@ -454,6 +456,9 @@ export class SideFrictionSystem {
     this.hitScratch.zone = hz;
     this.hitScratch.gap = bestGap;
     this.hitScratch.suggestShiftDir = bestShift;
+    this.hitScratch.requiredShiftMeters = bestShift
+      ? Math.max(0.4, Math.min(1.25, bestZone.width * 0.45 + 0.3))
+      : 0;
     return this.hitScratch;
   }
 
@@ -519,10 +524,10 @@ export class SideFrictionSystem {
 
       if (this.hasZoneConflict(armId, distBeforeStop)) continue;
 
-      const isAngkot = rng() < 0.62;
+      // Auto side friction only spawns region-universal curbside parked vehicles (no angkot ngetem).
       const laneW = arm.def.inLaneWidths[curbLane] ?? 3.2;
       const trafficLaneCenter = arm.inLaneCenters[curbLane];
-      // Nudge slightly closer to the curb edge for authentic Indonesian curbside friction
+      // Nudge slightly closer to the curb edge for authentic curbside friction
       const curbCenter = trafficLaneCenter + Math.min(0.45, laneW * 0.14);
       const duration =
         AUTO_MIN_DURATION_SEC + rng() * (AUTO_MAX_DURATION_SEC - AUTO_MIN_DURATION_SEC);
@@ -541,9 +546,9 @@ export class SideFrictionSystem {
       z.armInLeftX = arm.inLeftNormal.x;
       z.armInLeftY = arm.inLeftNormal.y;
       z.heading = Math.atan2(arm.inDir.y, arm.inDir.x);
-      z.width = isAngkot ? 1.9 : 1.8;
-      z.length = isAngkot ? 4.6 : 4.2;
-      z.kind = isAngkot ? 'angkot-stop' : 'parked';
+      z.width = 1.8;
+      z.length = 4.2;
+      z.kind = 'parked';
       z.remainingSec = duration;
       z.totalDurationSec = duration;
       z.phaseTimer = 0;
@@ -551,20 +556,12 @@ export class SideFrictionSystem {
       z.taperLength = 0;
       z.flagmanState = undefined;
       z.isUserPlaced = false;
-      z.label = isAngkot ? 'Angkot Ngetem' : 'Parkir Bahu';
+      z.label = 'Parkir Bahu';
 
-      if (isAngkot) {
-        const startDist = Math.min(Math.max(distBeforeStop, arm.def.length - 4.0), distBeforeStop + ANGKOT_SLIDE_DIST_M);
-        z.distBeforeStop = startDist;
-        z.globalLat = trafficLaneCenter;
-        z.phase = 'approaching';
-        z.hazardBlink = false;
-      } else {
-        z.distBeforeStop = distBeforeStop;
-        z.globalLat = curbCenter;
-        z.phase = 'static';
-        z.hazardBlink = false;
-      }
+      z.distBeforeStop = distBeforeStop;
+      z.globalLat = curbCenter;
+      z.phase = 'static';
+      z.hazardBlink = false;
 
       z.distanceAlongPath = Math.max(0, arm.def.length - z.distBeforeStop);
       const alongOut = arm.setback + z.distBeforeStop;

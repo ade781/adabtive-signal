@@ -427,7 +427,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         {(
                           [
                             { key: 'pedestriansEnabled', label: 'Pejalan Kaki & Zebra Cross' },
-                            { key: 'sideFrictionEnabled', label: 'Hambatan Samping (Angkot / Parkir)' },
+                            { key: 'sideFrictionEnabled', label: 'Hambatan Samping (Parkir Bahu / Galian)' },
                             { key: 'emergencyEnabled', label: 'Kendaraan Darurat & Preemption' },
                             { key: 'incidentsEnabled', label: 'Near-Miss TTC & Insiden Jalan' },
                             { key: 'articulationEnabled', label: 'Artikulasi Trailer Kendaraan Berat' },

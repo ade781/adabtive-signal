@@ -38,6 +38,7 @@ export const DEFAULT_CONFIG: SimConfig = {
   emergencyEnabled: true,
   incidentsEnabled: true,
   articulationEnabled: true,
+  microHazardsEnabled: true,
   fixedTimestepHz: 60,
   armNames: undefined,
   scenarioName: undefined,

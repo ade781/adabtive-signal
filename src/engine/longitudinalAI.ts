@@ -260,7 +260,7 @@ export function evaluateGlosaAndPlatoonDischarge(
     }
   }
 
-  // 3. Platoon Start-up Discharge Boost
+  // 3. Platoon Start-up Discharge Boost (smooth clutch-weighted ramp + gentle inching wave)
   const leaderPrevAccel =
     blockingLeader !== null && blockingLeader.prevAccel !== undefined && Number.isFinite(blockingLeader.prevAccel)
       ? blockingLeader.prevAccel
@@ -277,8 +277,19 @@ export function evaluateGlosaAndPlatoonDischarge(
     const weatherScale = Math.min(1.12, reactionMult);
     headwayMult = Math.max(0.84, Math.min(1.0, baseTight * weatherScale));
     if (vSpeed < 2.8) {
-      launchBoostScale = 1.03 + 0.11 * traits.riskTolerance;
+      launchBoostScale = 0.72 + 0.35 * (vSpeed / 2.8) + 0.08 * traits.riskTolerance;
     }
+  } else if (
+    light === 'red' &&
+    blockingLeader !== null &&
+    blockingLeader.originArm === v.originArm &&
+    safePhysicalGap > v.minGap + 0.45 &&
+    safePhysicalGap < 4.2 &&
+    vSpeed < 1.2
+  ) {
+    // Queue inching wave: gently roll forward into small opening gaps during red queue settling
+    desiredSpeedCap = Math.min(desiredSpeedCap, 1.35);
+    headwayMult = Math.min(headwayMult, 0.86);
   }
 
   return {

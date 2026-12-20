@@ -70,6 +70,7 @@ import {
   evaluateOcclusionPeekingCap,
   evaluateVehiclePerceptionProfile,
 } from './perceptionAI';
+import { RoadMicroHazardSystem } from './roadHazards';
 import { SimEvent, SimEventQueue } from './simEvents';
 import { SideFrictionSystem } from './sideFrictionSystem';
 import { SpatialHashGrid } from './spatialHash';
@@ -154,6 +155,7 @@ export class TrafficSimulation {
   private arbitrator = new ConstraintArbitrator(24);
   private pedestrians = new PedestrianSystem();
   private sideFriction = new SideFrictionSystem();
+  private microHazards = new RoadMicroHazardSystem();
   private incidents = new IncidentSystem();
   private stopGoEvents = 0;
   private movingVehicleIds = new Set<number>();
@@ -424,6 +426,7 @@ export class TrafficSimulation {
     this.boxReservation.reset();
     this.pedestrians.reset();
     this.sideFriction.reset();
+    this.microHazards.reset(this.compiledTopology, this.config.microHazardsEnabled !== false, this.rng);
     this.incidents.reset();
     this.stopGoEvents = 0;
     this.movingVehicleIds.clear();
@@ -528,6 +531,10 @@ export class TrafficSimulation {
       if (Math.abs(this.frictionGrid.extentMeters - nextExtent) > 5) {
         this.frictionGrid.reset(nextExtent);
       }
+      this.microHazards.reset(this.compiledTopology, this.config.microHazardsEnabled !== false, this.rng);
+    }
+    if (partial.microHazardsEnabled !== undefined && partial.microHazardsEnabled !== prev.microHazardsEnabled) {
+      this.microHazards.reset(this.compiledTopology, this.config.microHazardsEnabled !== false, this.rng);
     }
 
     // If customTopology changed structure completely, do a clean reset
@@ -1200,7 +1207,66 @@ export class TrafficSimulation {
     const activeCenter = laneCenters[v.laneIndex] ?? getGlobalLat(v.laneIndex, 0, armLw);
     v.targetLateralOffset = res.targetGlobalLat - activeCenter;
     v.crossingMarking = res.crossingMarking;
+    v.stagingAngle = res.stagingAngle;
     return res.isRhkPacking;
+  }
+
+  /**
+   * Active Horn Stimulus: wakes attention-drifted leaders on green, raises tailgate pressure,
+   * and gently nudges slow leaders on multi-lane roads toward the outer left lane (LHT).
+   */
+  private emitHornStimulus(sender: SimVehicle): void {
+    const cosH = Math.cos(sender.heading);
+    const sinH = Math.sin(sender.heading);
+    const nearby = this.spatialHash.queryRadius(sender.x, sender.y, 16, this.queryBufB);
+    for (let i = 0; i < nearby.length; i++) {
+      const target = nearby[i];
+      if (target.id === sender.id || target.inIncidentId !== undefined) continue;
+      const dx = target.x - sender.x;
+      const dy = target.y - sender.y;
+      const fwd = dx * cosH + dy * sinH;
+      if (fwd < 0.2 || fwd > 15.0) continue;
+      const lat = Math.abs(-dx * sinH + dy * cosH);
+      if (lat > 3.2) continue;
+
+      const tTraits = getDriverTraits(target);
+      // Wake up attention-drifted leader sitting on green!
+      if (target.reactionTimer > 0.05) {
+        target.reactionTimer = Math.max(0, target.reactionTimer * 0.25);
+      }
+      // Boost tailgate pressure & urge slight left courtesy drift if responsive
+      if (target.originArm === sender.originArm && target.speed < sender.speed + 2.0) {
+        target.tailgatePressure = Math.min(1, (target.tailgatePressure ?? 0) + 0.35);
+        if (tTraits.hornYieldSens >= 0.45 && target.vClass !== 'heavy' && !target.isReversing) {
+          target.targetLateralOffset = Math.min(1.1, target.targetLateralOffset + 0.28 * tTraits.hornYieldSens);
+        }
+      }
+    }
+    this.eventQueue.emit('horn', sender.x, sender.y, 0.58, undefined, undefined, sender.id);
+  }
+
+  /**
+   * Active High-Beam Flash Stimulus: signals intent during overtake or intersection negotiation.
+   */
+  private emitFlashStimulus(sender: SimVehicle): void {
+    sender.flashActiveTimer = 0.45;
+    const cosH = Math.cos(sender.heading);
+    const sinH = Math.sin(sender.heading);
+    const nearby = this.spatialHash.queryRadius(sender.x, sender.y, 24, this.queryBufB);
+    for (let i = 0; i < nearby.length; i++) {
+      const target = nearby[i];
+      if (target.id === sender.id || target.inIncidentId !== undefined) continue;
+      const dx = target.x - sender.x;
+      const dy = target.y - sender.y;
+      const fwd = dx * cosH + dy * sinH;
+      if (fwd < 1.0 || fwd > 22.0) continue;
+      const lat = Math.abs(-dx * sinH + dy * cosH);
+      if (lat > 4.2) continue;
+      const tTraits = getDriverTraits(target);
+      if (tTraits.hornYieldSens >= 0.55) {
+        target.cautionTimer = Math.max(target.cautionTimer ?? 0, 1.4);
+      }
+    }
   }
 
   private shouldStopForYellow(
@@ -1437,6 +1503,15 @@ export class TrafficSimulation {
       if (v.cautionTimer && v.cautionTimer > 0) {
         v.cautionTimer = Math.max(0, v.cautionTimer - dt);
       }
+      if (v.hornCooldown && v.hornCooldown > 0) {
+        v.hornCooldown = Math.max(0, v.hornCooldown - dt);
+      }
+      if (v.flashActiveTimer && v.flashActiveTimer > 0) {
+        v.flashActiveTimer = Math.max(0, v.flashActiveTimer - dt);
+      }
+      if (v.hesitationTimer && v.hesitationTimer > 0) {
+        v.hesitationTimer = Math.max(0, v.hesitationTimer - dt);
+      }
 
       const wasBrakingHard = Boolean(v.brakingHard);
       const wasAbortOvertake = v.overtakeState === 'abort';
@@ -1456,16 +1531,44 @@ export class TrafficSimulation {
             ? 'yellow'
             : 'red';
       const frontBumper = v.distanceAlongPath + v.length * 0.5;
+      const vTraits = getDriverTraits(v);
       const armMotorBox = armGeom ? armGeom.def.motorBoxEnabled : this.config.motorBoxEnabled;
       const armLTOR = armGeom ? armGeom.def.leftTurnOnRed : this.config.leftTurnOnRed;
       const rhkStopDist = v.stopLineDist - 3.5;
       const creepBonus = !armMotorBox && v.stopCreepMeters ? v.stopCreepMeters : 0;
       const stopSetback = creepBonus > 0 ? 0 : 0.25;
+      // Ide #6: Dynamic countdown pre-launch creep (last 3.5s of red / cross-yellow)
+      const isAboutToTurnGreen =
+        light === 'red' &&
+        !activeArmSet.has(v.originArm) &&
+        (crossArmYellowSoon || (this.isAllRed && this.phaseRemaining <= 1.8));
+      const dynamicPreCreep =
+        isAboutToTurnGreen &&
+        !v.isSlipLane &&
+        !v.isUTurn &&
+        v.distanceAlongPath < v.stopLineDist &&
+        vTraits.earlyStartPropensity >= 0.14
+          ? Math.min(1.15, (0.35 + vTraits.earlyStartPropensity * 1.1) * (1 - Math.min(1, Math.max(0, this.phaseRemaining) / 3.5)))
+          : 0;
       const effectiveStopDist =
         armMotorBox && v.vClass !== 'motor' && !v.isSlipLane && frontBumper <= rhkStopDist + 0.5
           ? rhkStopDist
-          : v.stopLineDist + creepBonus - stopSetback;
+          : v.stopLineDist + creepBonus + dynamicPreCreep - stopSetback;
       const distToStop = effectiveStopDist - frontBumper;
+      if (
+        isAboutToTurnGreen &&
+        discipline.discipline < 0.6 &&
+        this.isAllRed &&
+        this.phaseRemaining <= 0.45 &&
+        v.vClass === 'motor' &&
+        vTraits.earlyStartPropensity >= 0.35 &&
+        distToStop < 4.0 &&
+        !this.isBoxOccupiedByConflictingArm(v.originArm)
+      ) {
+        v.earlyStartActive = true;
+      } else if (light === 'green' || !isAboutToTurnGreen) {
+        v.earlyStartActive = false;
+      }
       if (light === 'green' && frontBumper <= v.stopLineDist + 0.3 + creepBonus) {
         v.yellowCommitted = false;
       }
@@ -1480,7 +1583,6 @@ export class TrafficSimulation {
       }
 
       // 1. Base Desired Speed scaled by driver profile, lane width, & contextual weather adaptation
-      const vTraits = getDriverTraits(v);
       const ctxBehavior = computeContextualBehaviorMod(
         vTraits,
         weather,
@@ -1523,6 +1625,17 @@ export class TrafficSimulation {
       // Racing-game style curvature lookahead speed cap (brakes BEFORE sharp apexes!)
       const baseDesiredBeforeCurve = desiredV;
       desiredV = computeCurvatureTargetSpeed(v, v.compiledPath, desiredV, weather);
+      // Ide #12: Road Surface Micro-Hazards (potholes, puddles, speed bumps)
+      const hazardEff = this.microHazards.evaluate(
+        v,
+        weather,
+        this.config.microHazardsEnabled !== false
+      );
+      v.hazardAvoidOffset = hazardEff.avoidLatOffset;
+      v.hazardGripMult = hazardEff.gripMult;
+      if (hazardEff.speedCap < desiredV) {
+        desiredV = Math.min(desiredV, hazardEff.speedCap);
+      }
       this.arbitrator.reset(baseDesiredBeforeCurve);
       if (desiredV < baseDesiredBeforeCurve - 0.15) {
         this.arbitrator.proposeValues('curve-grip', '', Infinity, desiredV, desiredV);
@@ -1734,7 +1847,7 @@ export class TrafficSimulation {
         }
 
         if (
-          ((light === 'red' && !canRunEarlyRed && !canLTOR) ||
+          ((light === 'red' && !canRunEarlyRed && !canLTOR && !v.earlyStartActive) ||
             stopForYellow ||
             holdForOccupiedBox ||
             holdYellowBox ||
@@ -1789,7 +1902,7 @@ export class TrafficSimulation {
             : sfHit.gap < 6.0
               ? 2.8
               : 4.5;
-          // Angkot/parked vehicles cause realistic squeeze slowdown; roadwork cones act as hard barrier
+          // Parked vehicles / roadwork zones trigger smooth partial straddle bypass (0.4..1.25m borrow)
           this.arbitrator.proposeValues(
             'side-friction',
             zoneLabel,
@@ -1800,10 +1913,21 @@ export class TrafficSimulation {
             isHardBarrier
           );
           if (sfHit.suggestShiftDir && !v.laneChangeDir && (!v.overtakeState || v.overtakeState === 'none')) {
-            const availHalf = Math.max(0, (lw - effClearanceWidth(v)) * 0.5 - 0.30);
-            if (availHalf > 0.12) {
-              const shiftSign = sfHit.suggestShiftDir === 'right' ? -1 : 1;
-              v.targetLateralOffset = Math.max(-availHalf, Math.min(availHalf, shiftSign * Math.max(0.28, availHalf)));
+            const roadInnerMin = armGeom ? armGeom.halfMedian + effClearanceWidth(v) * 0.5 + 0.15 : -2.0;
+            const roadOuterMax = armGeom ? armGeom.halfMedian + armGeom.inWidth - effClearanceWidth(v) * 0.5 - 0.15 : 4.0;
+            const laneBase = armGeom?.inLaneCenters[v.laneIndex] ?? getGlobalLat(v.laneIndex, 0, lw);
+            // Allow borrowing 0.4..1.25m into adjacent lane/shoulder smoothly when safe
+            const maxBorrowLeft = Math.max(0, roadOuterMax - laneBase);
+            const maxBorrowRight = Math.max(0, laneBase - roadInnerMin);
+            const desiredShift = sfHit.requiredShiftMeters;
+            if (sfHit.suggestShiftDir === 'right') {
+              const shift = Math.min(Math.max(0.4, desiredShift), maxBorrowRight + (armGeom?.def.medianWidth ? 0 : 0.45));
+              v.targetLateralOffset = -shift;
+              v.straddleOffset = -shift;
+            } else {
+              const shift = Math.min(Math.max(0.4, desiredShift), maxBorrowLeft + 0.45);
+              v.targetLateralOffset = shift;
+              v.straddleOffset = shift;
             }
           }
         }
@@ -1888,10 +2012,15 @@ export class TrafficSimulation {
         weather,
         this.envState.ambientDarkness
       );
-      // Ide #7: Archetype-specific turn signal onset horizon
+      // Ide #7 & #8: Archetype-specific turn signal onset with authentic late / forget imperfection
       if (!v.laneChangeDir && !v.pendingLaneChangeDir && (!v.overtakeState || v.overtakeState === 'none')) {
+        const bMode = v.blinkerBehavior ?? 'normal';
+        const effOnsetDist = bMode === 'late' ? Math.min(11.5, vTraits.signalOnsetDist * 0.42) : vTraits.signalOnsetDist;
+        const canShowBlinker = bMode !== 'forget' || v.distanceAlongPath >= v.stopLineDist + 0.5;
         v.turnSignalActive =
-          v.distanceAlongPath < v.exitLineDist && v.distanceAlongPath > v.stopLineDist - vTraits.signalOnsetDist
+          canShowBlinker &&
+          v.distanceAlongPath < v.exitLineDist &&
+          v.distanceAlongPath > v.stopLineDist - effOnsetDist
             ? v.turn === 'uturn'
               ? 'right'
               : v.turn === 'left' || v.turn === 'right'
@@ -1928,20 +2057,22 @@ export class TrafficSimulation {
           gapCautiousMult: perception.gapCautiousMult,
         }
       );
+      v.inchingActive = false;
       if (yieldDecision.shouldYield) {
         v.isYielding = true;
         v.yieldTargetId = yieldDecision.targetId;
+        v.inchingActive = Boolean(yieldDecision.inching);
         desiredV = Math.min(desiredV, yieldDecision.speedCap * weather.speedMult[v.vClass]);
         this.arbitrator.proposeValues(
           'yield',
           '',
           yieldDecision.yieldGap,
-          0,
+          yieldDecision.inching ? Math.min(0.95, yieldDecision.speedCap) : 0,
           yieldDecision.speedCap * weather.speedMult[v.vClass],
           yieldDecision.targetId,
-          true
+          !yieldDecision.inching
         );
-        if (yieldDecision.yieldGap < nearestGap) {
+        if (!yieldDecision.inching && yieldDecision.yieldGap < nearestGap) {
           nearestGap = Math.max(0.1, yieldDecision.yieldGap);
           leadSpeed = 0;
           stoppingForSignal = true;
@@ -2051,7 +2182,7 @@ export class TrafficSimulation {
         }
       }
 
-      // Ide #11 Defensive Flanking Cushion + Ide #13 Undivided-road curb/peek lateral offset
+      // Ide #11 Defensive Flanking Cushion + Ide #10 Soft Straddling + Ide #13 Undivided-road curb/peek + Ide #12 Hazard Dodge
       if (
         v.vClass !== 'motor' &&
         !v.isReversing &&
@@ -2062,15 +2193,17 @@ export class TrafficSimulation {
         (v.wideSwingState === undefined || v.wideSwingState === 'none') &&
         v.distanceAlongPath < v.stopLineDist
       ) {
-        const availHalf = Math.max(0, (lw - v.width) * 0.5 - 0.18);
+        const straddleExtra = !hasPhysicalMedian && v.speed > 1.5 ? 0.22 : 0.1;
+        const availHalf = Math.max(0, (lw - v.width) * 0.5 - 0.12 + straddleExtra);
         const flankShift =
           maxFlankingHazard > 0
-            ? flankingAwaySign * Math.min(0.18, 0.14 * maxFlankingHazard * vTraits.flankingCushionMult)
+            ? flankingAwaySign * Math.min(0.24, 0.16 * maxFlankingHazard * vTraits.flankingCushionMult)
             : 0;
+        const hazardShift = v.hazardAvoidOffset ?? 0;
         const desiredSubtleLat =
           distToStop > 5.0
-            ? Math.max(-availHalf, Math.min(availHalf, mapMod.undividedLateralShift + flankShift))
-            : 0;
+            ? Math.max(-availHalf, Math.min(availHalf, mapMod.undividedLateralShift + flankShift + hazardShift))
+            : hazardShift * 0.3;
         if (Math.abs(desiredSubtleLat) > 1e-3 || Math.abs(v.targetLateralOffset) <= availHalf + 0.05) {
           v.targetLateralOffset = desiredSubtleLat;
         }
@@ -2089,6 +2222,12 @@ export class TrafficSimulation {
           discipline,
           light
         );
+        if ((v.hazardAvoidOffset ?? 0) !== 0 && !isRhkPacking && v.speed > 1.5) {
+          v.targetLateralOffset += v.hazardAvoidOffset! * 0.65;
+        }
+        if (light === 'green') {
+          v.stagingAngle = (v.stagingAngle ?? 0) * Math.max(0, 1 - 6.0 * dt);
+        }
       }
 
       let didMobilChange = false;
@@ -2602,10 +2741,35 @@ export class TrafficSimulation {
         v.frustration = Math.max(0, (v.frustration ?? 0) - dt * 0.18 * frustTraits.frustrationDecayMult);
       }
 
+      // Ide #7: Active autonomous horn / high-beam flash stimuli (wakes drifted leaders / urges slow blockers)
+      if (
+        !v.isPlayerControlled &&
+        (v.hornCooldown ?? 0) <= 0 &&
+        blockingLeader !== null &&
+        blockingLeader.originArm === v.originArm &&
+        physicalGap < 9.0
+      ) {
+        if (light === 'green' && blockingLeader.speed < 0.4 && blockingLeader.reactionTimer > 0.12 && vTraits.hornUseTendency > 0.25) {
+          this.emitHornStimulus(v);
+          v.hornCooldown = 2.6 + (1 - vTraits.hornUseTendency) * 2.5;
+        } else if ((v.frustration ?? 0) > 0.72 && blockingLeader.speed < 1.5 && this.rng() < 0.04 * vTraits.hornUseTendency) {
+          this.emitHornStimulus(v);
+          v.hornCooldown = 3.5;
+        } else if (v.overtakeState === 'pull_out' && (v.flashActiveTimer ?? 0) <= 0 && vTraits.hornUseTendency >= 0.35) {
+          this.emitFlashStimulus(v);
+        }
+      }
+
       // Ide #8: Tactical telemetry intentTag classification
       let intentTag: VehicleIntentTag = 'cruise';
       if (v.isReversing) {
         intentTag = 'reverse';
+      } else if (v.earlyStartActive) {
+        intentTag = 'early_creep';
+      } else if (v.inchingActive) {
+        intentTag = 'inching';
+      } else if (hazardEff.activeKind !== null) {
+        intentTag = 'hazard_dodge';
       } else if (v.overtakeState && v.overtakeState !== 'none') {
         intentTag = 'overtake';
       } else if (v.holdingYellowBox) {
@@ -2714,8 +2878,9 @@ export class TrafficSimulation {
         const throttleVal = Math.max(0, Math.min(1, inp.throttle));
         const ptRes = stepPowertrain(v, throttleVal, brakeVal, dt, mu);
         const kinRes = stepBicycle2D(v, targetSteer, ptRes.ax, dt, mu);
-        if (inp.horn) {
-          this.eventQueue.emit('horn', v.x, v.y, 0.85, undefined, undefined, v.id);
+        if (inp.horn && (v.hornCooldown ?? 0) <= 0) {
+          this.emitHornStimulus(v);
+          v.hornCooldown = 0.65;
         }
         if ((kinRes.isSliding || kinRes.slipRatio > 0.35) && v.speed > 3.5 && this.simTime - this.lastScreechEmitTime > 0.45) {
           this.lastScreechEmitTime = this.simTime;
@@ -2777,7 +2942,9 @@ export class TrafficSimulation {
       v.lateralOffset = nextLat;
       v.lateralVelocity = nextLatVel;
       v.steerAngle = nextSteerAngle;
-      v.wheelAngle = nextSteerAngle;
+      if (!use2DBicycle) {
+        v.wheelAngle = nextSteerAngle;
+      }
       v.crossingMarking = nextCrossingMarking;
 
       const minBuffer = 0.05;
@@ -2865,16 +3032,17 @@ export class TrafficSimulation {
           this.playerVehicleId = null;
           this.playerInput = null;
         }
-      } else if (use2DBicycle && !v.isReversing) {
-        // Compute powertrain & true 2D bicycle kinematics while projecting progress for AI signals
+      } else if (use2DBicycle) {
+        // Unified Single-Source 2D Bicycle Physics (forward AND reverse!)
+        const effMu = mu * (v.hazardGripMult ?? 1.0);
         const rawAx = dt > 1e-4 ? (v.speed - prevSpeed) / dt : 0;
         const throttleReq = rawAx > 0.05 ? Math.min(1, rawAx / Math.max(0.5, v.maxAccel)) : 0;
         const brakeReq = rawAx < -0.05 ? Math.min(1, -rawAx / Math.max(0.8, v.comfortDecel * 1.4)) : 0;
-        const ptRes = stepPowertrain(v, throttleReq, brakeReq, dt, mu);
+        const ptRes = stepPowertrain(v, throttleReq, brakeReq, dt, effMu);
 
         // Trailer tail-swing hazard awareness from nearby turning articulated heavy vehicles
         let extraLatBuf = 0;
-        if (v.vClass !== 'heavy') {
+        if (v.vClass !== 'heavy' && !v.isReversing) {
           this.spatialHash.queryRadius(v.x, v.y, 12.0, this.queryBufB);
           const swing = computeTrailerTailSwingHazard(v, this.queryBufB);
           if (swing.latBuffer > 0.01) {
@@ -2886,37 +3054,49 @@ export class TrafficSimulation {
         }
 
         const pp = computePurePursuit2DSteer(v, v.path, nextLat + extraLatBuf, dt, weather);
-        // Feed requested longitudinal accel from IDM blended with powertrain gear response
         const blendAx = Math.max(rawAx, ptRes.ax * 0.35 + rawAx * 0.65);
-        // Restore prevSpeed briefly so stepBicycle2D integrates from true prior speed
         const aiTargetSpeed = v.speed;
         v.speed = prevSpeed;
-        const kinRes = stepBicycle2D(v, pp.steerAngle, blendAx, dt, mu);
-        // Keep AI longitudinal stop-line safety authoritative when stopped/clamped
-        if (clampToStopLine && aiTargetSpeed <= 0.05) {
-          v.speed = 0;
-          v.vx = 0;
-          v.vy = 0;
-        } else if (Math.abs(v.speed - aiTargetSpeed) > 1.2 && aiTargetSpeed < v.speed) {
-          v.speed = aiTargetSpeed;
-          v.vx = Math.cos(v.heading) * v.speed;
-          v.vy = Math.sin(v.heading) * v.speed;
+        const kinRes = stepBicycle2D(v, pp.steerAngle, blendAx, dt, effMu);
+
+        // Smooth stop-line & emergency braking damper (no harsh snap except final 0.05 m/s creep settle)
+        if (clampToStopLine && aiTargetSpeed <= 0.08 && v.speed < 0.85) {
+          v.speed = Math.max(0, v.speed - Math.max(2.2, v.comfortDecel * 1.1) * dt);
+          if (v.speed < 0.05) {
+            v.speed = 0;
+            v.vx = 0;
+            v.vy = 0;
+          }
+        } else if (v.speed > aiTargetSpeed + 0.3) {
+          const decelClamp = Math.max(v.comfortDecel * 1.6, (v.speed - aiTargetSpeed) * 4.5);
+          v.speed = Math.max(aiTargetSpeed, v.speed - decelClamp * dt);
+          const sSign = v.isReversing ? -1 : 1;
+          v.vx = Math.cos(v.heading) * v.speed * sSign;
+          v.vy = Math.sin(v.heading) * v.speed * sSign;
+        }
+
+        // Apply subtle angled staging heading when stationary in red-light motor fan-out
+        if (v.vClass === 'motor' && v.speed < 0.35 && !v.isReversing && v.stagingAngle) {
+          const targetStagedHeading = v.path.sample(v.distanceAlongPath).heading + v.stagingAngle;
+          let dH = targetStagedHeading - v.heading;
+          while (dH > Math.PI) dH -= Math.PI * 2;
+          while (dH < -Math.PI) dH += Math.PI * 2;
+          v.heading += dH * Math.min(1, 5.0 * dt);
         }
 
         if ((kinRes.isSliding || kinRes.slipRatio > 0.38) && v.speed > 4.0 && this.simTime - this.lastScreechEmitTime > 0.5) {
           this.lastScreechEmitTime = this.simTime;
           this.eventQueue.emit('brake_screech', v.x, v.y, Math.min(1, kinRes.slipRatio + 0.2), undefined, kinRes.slipRatio, v.id);
         }
-        if ((v.frustration ?? 0) > 0.88 && v.speed < 1.0 && this.rng() < 0.012) {
-          this.eventQueue.emit('horn', v.x, v.y, 0.55, undefined, undefined, v.id);
-        }
 
-        // Gently keep pose tightly aligned to road progress projection on long straights without snapping
+        // Read-only progress projection (prevents dual-integrator lateral tug-of-war!)
         const proj = projectPoseToPathProgress(v, v.path, v.distanceAlongPath);
         if (Math.abs(proj.distanceAlongPath - v.distanceAlongPath) < 6.0) {
-          v.distanceAlongPath = Math.max(v.distanceAlongPath, proj.distanceAlongPath);
-          if (!v.isPlayerControlled) {
-            v.lateralOffset = v.lateralOffset * 0.65 + proj.lateralOffset * 0.35;
+          v.distanceAlongPath = v.isReversing
+            ? Math.min(v.distanceAlongPath, proj.distanceAlongPath)
+            : Math.max(v.distanceAlongPath, proj.distanceAlongPath);
+          if (!v.isPlayerControlled && !v.isReversing && Math.abs(proj.lateralOffset - v.lateralOffset) < 2.2) {
+            v.lateralOffset = proj.lateralOffset;
           }
         }
         updateArticulatedTrailer(v, articulationEnabled, dt);
@@ -3004,6 +3184,7 @@ export class TrafficSimulation {
       frictionGrid: this.frictionGrid,
       pedestrians: this.pedestrians,
       sideFriction: this.sideFriction,
+      microHazards: this.config.microHazardsEnabled !== false ? this.microHazards.getHazards() : [],
       incidents: this.incidents,
       eventDirector: this.eventDirector,
       phaseHistory: this.phaseHistory,

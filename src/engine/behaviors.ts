@@ -83,6 +83,20 @@ export interface SimVehicle extends Vehicle {
   trailerVx?: number;
   trailerVy?: number;
   trailerAngularVel?: number;
+  // Gameplay & Indonesian rider dynamics runtime fields
+  clutchProgress?: number;       // 0..1 smooth launch clutch engagement
+  wobblePhase?: number;          // radians phase for low-speed motorcycle balance wobble
+  yawLagVel?: number;            // subtle body/weight transfer lag state
+  stagingAngle?: number;         // radians angled staging at red light (motor fan-out)
+  hornCooldown?: number;         // cooldown before emitting another active horn
+  flashActiveTimer?: number;     // remaining high-beam flash signaling duration
+  blinkerBehavior?: 'normal' | 'late' | 'forget';
+  hesitationTimer?: number;      // brief pre-turn hesitation sway timer
+  inchingActive?: boolean;       // nose-in creep negotiation state
+  earlyStartActive?: boolean;    // controlled early launch just before green (low discipline)
+  straddleOffset?: number;       // soft dashed-line straddling offset in dense/undivided traffic
+  hazardAvoidOffset?: number;    // active micro-hazard dodge offset
+  hazardGripMult?: number;       // local surface grip multiplier from micro-hazards
 }
 
 export function getGlobalLat(laneIndex: number, lateralOffset: number, lw: number, laneCenters?: readonly number[]): number {

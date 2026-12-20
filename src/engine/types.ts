@@ -32,7 +32,11 @@ export type VehicleIntentTag =
   | 'tailgate_yield'
   | 'caution'
   | 'dilemma_commit'
-  | 'reverse';
+  | 'reverse'
+  | 'inching'
+  | 'early_creep'
+  | 'lane_dive'
+  | 'hazard_dodge';
 
 export interface MapOverlayLayers {
   /** Under-chassis archetype accent + zoom-adaptive screen-space badge pills */
@@ -111,7 +115,8 @@ export interface SimConfig {
 
   // Driver Intelligence v2 extended config toggles for the 12-idea realism & gameplay suite
   pedestriansEnabled?: boolean;  // Zebra cross & pelican crossing pedestrians (default true)
-  sideFrictionEnabled?: boolean; // Angkot/bus ngetem stops & curbside friction (default true)
+  sideFrictionEnabled?: boolean; // Curbside parked vehicles & roadwork cones (default true)
+  microHazardsEnabled?: boolean; // Road surface micro-hazards: potholes, puddles, speed bumps (default true)
   emergencyEnabled?: boolean;    // Occasional ambulance/fire truck with signal preemption (default true)
   incidentsEnabled?: boolean;    // Near-miss TTC & rare fender-bender/breakdown lane blocks (default true)
   articulationEnabled?: boolean; // Articulated trailer hitch physics for heavy vehicles (default true)
@@ -188,6 +193,19 @@ export interface SideFrictionZone {
   hazardBlink?: boolean;
   taperLength?: number;
   flagmanState?: 'go' | 'stop';
+}
+
+export interface RoadMicroHazard {
+  id: number;
+  armId: string;
+  laneIndex: number;
+  distanceAlongPath: number;
+  x: number;
+  y: number;
+  heading: number;
+  radius: number;
+  kind: 'pothole' | 'puddle' | 'speed-bump';
+  severity: number; // 0.3 .. 1.0
 }
 
 export interface IncidentEvent {
@@ -469,5 +487,6 @@ export interface SimSnapshot {
   frictionGrid?: FrictionHeatmapSnapshot;
   pedestrians?: Pedestrian[];
   sideFrictionZones?: SideFrictionZone[];
+  microHazards?: RoadMicroHazard[];
   incidents?: IncidentEvent[];
 }

@@ -19,6 +19,7 @@ import {
   DriverArchetype,
   EmergencyPreemptionState,
   PhaseRecord,
+  RoadMicroHazard,
   SignalColor,
   SignalControlMode,
   SimConfig,
@@ -80,6 +81,7 @@ export interface SnapshotContext {
   frictionGrid: SpatialFrictionGrid;
   pedestrians: PedestrianSystem;
   sideFriction: SideFrictionSystem;
+  microHazards: RoadMicroHazard[];
   incidents: IncidentSystem;
   eventDirector: EventDirector;
   phaseHistory: PhaseRecord[];
@@ -365,6 +367,7 @@ export function buildSimSnapshot(ctx: SnapshotContext): SimSnapshot {
     frictionGrid: ctx.frictionGrid.toSnapshot(),
     pedestrians: pedestriansSnap,
     sideFrictionZones: sideFrictionSnap,
+    microHazards: ctx.microHazards,
     incidents: incidentsSnap,
   };
 }
