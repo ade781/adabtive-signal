@@ -71,7 +71,7 @@ adabtive-signal/
 npm install
 ```
 
-### 2. Menjalankan Mode Pengembangan (*Development Server*)
+### 2. berjalan di Mode Pengembangan (*Development Server*)
 ```bash
 npm run dev
 ```
