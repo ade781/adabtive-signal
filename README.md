@@ -42,13 +42,13 @@ Simulator persimpangan lalu lintas 4-arah berbasis web dengan aturan **lajur kir
 adabtive-signal/
 ├── assets/                   # Sumber 79 aset SVG (vehicles, infra, road, city, ui)
 ├── public/assets/            # Aset SVG statis yang disajikan oleh Vite
-├── ui-concepts/              # Referensi mockup konsep UI awal
+├── docs/ui-concepts/         # Referensi mockup konsep UI awal
 ├── src/
 │   ├── engine/
 │   │   ├── types.ts          # Definisi tipe konfigurasi, kendaraan, sinyal & statistik
 │   │   ├── geometry.ts       # Geometri LHT, kurva Bézier, PathCache & steering yaw
 │   │   ├── simulation.ts     # Core engine (IDM, seepage, 4-fase sinyal, 2-pass update)
-│   │   └── test_sim.ts       # Suite uji stres & validasi 2D lintas-lajur (CLI)
+│   │   └── __tests__/        # Suite uji stres & validasi engine (CLI)
 │   ├── canvas/
 │   │   ├── assetLoader.ts    # Preloader & cache SVG
 │   │   └── IntersectionCanvas.tsx # Renderer kanvas 2D HiDPI + offscreen caching
@@ -84,7 +84,7 @@ npm run build
 
 ### 4. Menjalankan Pengujian Engine (*Headless Stress Test*)
 ```bash
-npx tsx src/engine/test_sim.ts
+npx tsx src/engine/__tests__/test_sim.ts
 ```
 Menguji kontinuitas 12 jalur belok LHT, skenario lajur sempit (`2.8m`) vs lebar (`4.0m`), skenario dominan kendaraan berat, mutasi konfigurasi, serta verifikasi nol *overlap* 2D dan nol `NaN`.
 

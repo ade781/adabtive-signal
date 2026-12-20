@@ -1,7 +1,7 @@
-import { createPathCache, getDestArm, getTurnRadius, sampleWithLateralOffset } from './geometry';
-import { SCENARIO_PRESETS } from './presets';
-import { DEFAULT_CONFIG, TrafficSimulation } from './simulation';
-import { ArmId, SimConfig, TurnIntent } from './types';
+import { createPathCache, getDestArm, getTurnRadius, sampleWithLateralOffset } from '../geometry';
+import { SCENARIO_PRESETS } from '../presets';
+import { DEFAULT_CONFIG, TrafficSimulation } from '../simulation';
+import { ArmId, SimConfig, TurnIntent } from '../types';
 
 function assert(cond: boolean, msg: string) {
   if (!cond) {

@@ -2,7 +2,6 @@ import {
   findEmergencyArm,
   pickNextArmAdaptive,
   pickNextPhaseAdaptive,
-  sampleDetectorLoops,
   shouldExtendGreenPhase,
   shouldExtendPhaseAdaptive,
 } from './adaptiveController';
@@ -31,14 +30,11 @@ import {
   DEFAULT_CONFIG,
   getArmGreenDuration,
   QUEUE_SPEED_THRESHOLD,
-  VEHICLE_SPECS,
 } from './constants';
 import {
   ARCHETYPE_ORDER,
   computeContextualBehaviorMod,
   getDriverTraits,
-  normalizeDriverProfileMix,
-  resolveSpawnDriverIdentity,
 } from './driverIntelligence';
 import {
   DEFAULT_ENVIRONMENT,
@@ -47,7 +43,7 @@ import {
   WEATHER_PROFILES,
 } from './environmentDynamics';
 import { EventDirector } from './eventDirector';
-import { computeGameplayMetrics, SCENARIO_CHALLENGES, ScenarioChallenge } from './gameplayMetrics';
+import { SCENARIO_CHALLENGES, ScenarioChallenge } from './gameplayMetrics';
 import { getEffectiveRoadWidth, getLaneWidth, sampleWithLateralOffset } from './geometry';
 import { IncidentSystem } from './incidentSystem';
 import {
@@ -73,7 +69,6 @@ import { PedestrianSystem } from './pedestrianSystem';
 import {
   evaluateOcclusionPeekingCap,
   evaluateVehiclePerceptionProfile,
-  getEffectiveBlinkerDir,
 } from './perceptionAI';
 import { SimEvent, SimEventQueue } from './simEvents';
 import { SideFrictionSystem } from './sideFrictionSystem';
@@ -95,15 +90,12 @@ import {
 import { stepPowertrain } from './tirePhysics';
 import { compileTopology, simConfigToTopology } from './topologyBuilder';
 import {
-  CompiledMovementPath,
   CompiledTopology,
   MovementKind,
   MovementSignalState,
   SignalPhaseDef,
 } from './topologyTypes';
 import {
-  ArchetypeStat,
-  ArmId,
   CycleRecord,
   DriverArchetype,
   EmergencyPreemptionState,
@@ -127,109 +119,10 @@ import {
 
 export { DEFAULT_CONFIG };
 
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+import { makeVehiclePathWrapper, mulberry32, normalizeConfig, toLegacyArmId } from './simHelpers';
+import { buildSimSnapshot, ArchetypeStatAccumulator } from './simSnapshot';
+import { spawnEmergencyVehicleInSim, SpawnContext, trySpawnOneInSim } from './simSpawner';
 
-function normalizeConfig(raw: SimConfig): SimConfig {
-  const lanes = Math.max(1, Math.min(4, Math.round(raw.lanesPerDirection)));
-  const lw = Math.max(2.8, Math.min(4.2, +(raw.laneWidth ?? raw.roadWidthPerDirection / lanes).toFixed(2)));
-  const roadLength = Math.max(40, Math.min(200, Number.isFinite(raw.roadLength) ? raw.roadLength : DEFAULT_CONFIG.roadLength));
-  const motorRate = Math.max(0, Number.isFinite(raw.motorRate) ? raw.motorRate : 0);
-  const carRate = Math.max(0, Number.isFinite(raw.carRate) ? raw.carRate : 0);
-  const heavyRate = Math.max(0, Number.isFinite(raw.heavyRate) ? raw.heavyRate : 0);
-  const turnLeftPct = Math.max(0, Number.isFinite(raw.turnLeftPct) ? raw.turnLeftPct : 0);
-  const turnStraightPct = Math.max(0, Number.isFinite(raw.turnStraightPct) ? raw.turnStraightPct : 0);
-  const turnRightPct = Math.max(0, Number.isFinite(raw.turnRightPct) ? raw.turnRightPct : 0);
-  const uTurnPct = Math.max(0, Math.min(30, Number.isFinite(raw.uTurnPct) ? raw.uTurnPct! : 0));
-  const greenDuration = Math.max(3, Math.min(180, Number.isFinite(raw.greenDuration) ? raw.greenDuration : DEFAULT_CONFIG.greenDuration));
-  const yellowDuration = Math.max(1, Number.isFinite(raw.yellowDuration) ? raw.yellowDuration : DEFAULT_CONFIG.yellowDuration);
-  const allRedDuration = Math.max(0, Number.isFinite(raw.allRedDuration) ? raw.allRedDuration : DEFAULT_CONFIG.allRedDuration);
-  const armGreenDurations: Record<ArmId, number> | undefined = raw.armGreenDurations
-    ? {
-      north: Math.max(3, Math.min(180, Number.isFinite(raw.armGreenDurations.north) ? raw.armGreenDurations.north : greenDuration)),
-      east: Math.max(3, Math.min(180, Number.isFinite(raw.armGreenDurations.east) ? raw.armGreenDurations.east : greenDuration)),
-      south: Math.max(3, Math.min(180, Number.isFinite(raw.armGreenDurations.south) ? raw.armGreenDurations.south : greenDuration)),
-      west: Math.max(3, Math.min(180, Number.isFinite(raw.armGreenDurations.west) ? raw.armGreenDurations.west : greenDuration)),
-    }
-    : undefined;
-  const rawWeights = raw.armWeights ?? DEFAULT_CONFIG.armWeights!;
-  const armWeights: Record<ArmId, number> = {
-    north: Math.max(0, Number.isFinite(rawWeights.north) ? rawWeights.north : 1),
-    east: Math.max(0, Number.isFinite(rawWeights.east) ? rawWeights.east : 1),
-    south: Math.max(0, Number.isFinite(rawWeights.south) ? rawWeights.south : 1),
-    west: Math.max(0, Number.isFinite(rawWeights.west) ? rawWeights.west : 1),
-  };
-  return {
-    ...raw,
-    lanesPerDirection: lanes,
-    laneWidth: lw,
-    roadWidthPerDirection: +(lanes * lw).toFixed(2),
-    roadLength,
-    motorRate,
-    carRate,
-    heavyRate,
-    turnLeftPct,
-    turnStraightPct,
-    turnRightPct,
-    uTurnPct,
-    greenDuration,
-    armGreenDurations,
-    yellowDuration,
-    allRedDuration,
-    armWeights,
-    signalPhasePreset: raw.signalPhasePreset ?? '4-phase-split',
-    leftTurnOnRed: Boolean(raw.leftTurnOnRed ?? DEFAULT_CONFIG.leftTurnOnRed),
-    motorSwarmMode: Boolean(raw.motorSwarmMode ?? DEFAULT_CONFIG.motorSwarmMode),
-    motorBoxEnabled: Boolean(raw.motorBoxEnabled ?? DEFAULT_CONFIG.motorBoxEnabled),
-    hasMedian: Boolean(raw.hasMedian ?? DEFAULT_CONFIG.hasMedian),
-    yellowBoxEnabled: Boolean(raw.yellowBoxEnabled ?? DEFAULT_CONFIG.yellowBoxEnabled),
-    driverDiscipline: Math.max(0, Math.min(1, Number.isFinite(raw.driverDiscipline) ? raw.driverDiscipline! : 0.72)),
-    driverProfileMix: raw.driverProfileMix
-      ? normalizeDriverProfileMix(raw.driverProfileMix)
-      : { ...DEFAULT_CONFIG.driverProfileMix! },
-    smartOvertaking: raw.smartOvertaking !== false,
-    oncomingOvertaking: raw.oncomingOvertaking !== false,
-    connectedVehicleRatio: Math.max(0, Math.min(1, Number.isFinite(raw.connectedVehicleRatio) ? raw.connectedVehicleRatio! : 0)),
-    environment: raw.environment ? { ...DEFAULT_ENVIRONMENT, ...raw.environment } : { ...DEFAULT_ENVIRONMENT },
-    pedestriansEnabled: raw.pedestriansEnabled !== false,
-    sideFrictionEnabled: raw.sideFrictionEnabled !== false,
-    emergencyEnabled: raw.emergencyEnabled !== false,
-    incidentsEnabled: raw.incidentsEnabled !== false,
-    articulationEnabled: raw.articulationEnabled !== false,
-    fixedTimestepHz: Math.max(
-      20,
-      Math.min(120, Number.isFinite(raw.fixedTimestepHz) ? Math.round(raw.fixedTimestepHz!) : 60)
-    ),
-    physicsMode: raw.physicsMode === 'legacy-rail' ? 'legacy-rail' : '2d-bicycle',
-    directorEnabled: Boolean(raw.directorEnabled ?? false),
-    cameraShakeEnabled: raw.cameraShakeEnabled !== false,
-  };
-}
-
-function toLegacyArmId(armId: string): ArmId {
-  if (armId === 'north' || armId === 'east' || armId === 'south' || armId === 'west') {
-    return armId;
-  }
-  return 'north';
-}
-
-function makeVehiclePathWrapper(compiled: CompiledMovementPath): SimVehicle['path'] {
-  return {
-    turn: compiled.movement === 'uturn' ? 'right' : compiled.movement,
-    stopLineDist: compiled.stopLineDist,
-    exitLineDist: compiled.exitLineDist,
-    totalPathLength: compiled.totalPathLength,
-    sample: (d: number) => compiled.sample(d),
-  };
-}
 
 export class TrafficSimulation {
   private config: SimConfig;
@@ -310,24 +203,7 @@ export class TrafficSimulation {
   private yellowBoxHoldCount = 0;
   private reverseRecoveryCount = 0;
   private markingCrossCount = 0;
-  private archetypeStats: Record<
-    DriverArchetype,
-    {
-      exited: number;
-      totalWait: number;
-      overtakes: number;
-      markingCrosses: number;
-      hardBrakes: number;
-      yieldsGiven: number;
-      yellowBoxHolds: number;
-      tailgateYields: number;
-      handshakes: number;
-      frustrationSum: number;
-      frustrationSamples: number;
-      speedSum: number;
-      speedSamples: number;
-    }
-  > = {
+  private archetypeStats: Record<DriverArchetype, ArchetypeStatAccumulator> = {
     defensive: { exited: 0, totalWait: 0, overtakes: 0, markingCrosses: 0, hardBrakes: 0, yieldsGiven: 0, yellowBoxHolds: 0, tailgateYields: 0, handshakes: 0, frustrationSum: 0, frustrationSamples: 0, speedSum: 0, speedSamples: 0 },
     commuter: { exited: 0, totalWait: 0, overtakes: 0, markingCrosses: 0, hardBrakes: 0, yieldsGiven: 0, yellowBoxHolds: 0, tailgateYields: 0, handshakes: 0, frustrationSum: 0, frustrationSamples: 0, speedSum: 0, speedSamples: 0 },
     hurried: { exited: 0, totalWait: 0, overtakes: 0, markingCrosses: 0, hardBrakes: 0, yieldsGiven: 0, yellowBoxHolds: 0, tailgateYields: 0, handshakes: 0, frustrationSum: 0, frustrationSamples: 0, speedSum: 0, speedSamples: 0 },
@@ -456,144 +332,23 @@ export class TrafficSimulation {
     this.eventQueue.emit('pelican_beep', 0, 0, 0.75, 'PELICAN AKTIF');
   }
 
+  private makeSpawnCtx(): SpawnContext {
+    const self = this;
+    return {
+      config: this.config,
+      compiledTopology: this.compiledTopology,
+      envState: this.envState,
+      mapContext: this.mapContext,
+      vehicles: this.vehicles,
+      rng: this.rng,
+      get armSpawnCursor() { return self.armSpawnCursor; },
+      set armSpawnCursor(v: number) { self.armSpawnCursor = v; },
+      nextId: () => self.nextVehicleId++,
+    };
+  }
+
   public spawnEmergencyVehicle(armId?: string, kind?: 'ambulance' | 'fire'): boolean {
-    const order = this.compiledTopology.armOrder;
-    if (order.length === 0) return false;
-    const emKind: 'ambulance' | 'fire' = kind ?? (this.rng() < 0.7 ? 'ambulance' : 'fire');
-    const vClass: VehicleClass = emKind === 'fire' ? 'heavy' : 'car';
-    const spec = VEHICLE_SPECS[vClass];
-
-    const candidates = armId && this.compiledTopology.armsById[armId]
-      ? [armId]
-      : this.pickWeightedArmOrder();
-
-    for (const candidateArm of candidates) {
-      const armGeom = this.compiledTopology.armsById[candidateArm];
-      if (!armGeom) continue;
-      const turn: MovementKind = armGeom.destByMovement.straight
-        ? 'straight'
-        : ((Object.keys(armGeom.destByMovement)[0] as MovementKind | undefined) ?? 'straight');
-      // Prefer lane 0 (innermost / fastest lane) for emergency corridor
-      const laneIndex = 0;
-      const compiledPath = this.compiledTopology.pathLookup[candidateArm]?.[turn]?.[laneIndex];
-      if (!compiledPath) continue;
-
-      const lw = armGeom.def.inLaneWidths[laneIndex] ?? getLaneWidth(this.config);
-      const myGlobalLat = getGlobalLat(laneIndex, 0, lw, armGeom.inLaneCenters);
-      const length = emKind === 'fire' ? 7.4 : 5.4;
-      const width = emKind === 'fire' ? 2.4 : 2.1;
-      const minClearance = length + spec.minGap + 2.5;
-
-      let blocked = false;
-      for (let i = 0; i < this.vehicles.length; i++) {
-        const other = this.vehicles[i];
-        if (other.originArm !== candidateArm) continue;
-        const otherLat = getGlobalLat(other.laneIndex, other.lateralOffset, lw, armGeom.inLaneCenters);
-        if (Math.abs(myGlobalLat - otherLat) < (width + effClearanceWidth(other)) * 0.5 + 0.25) {
-          if (other.distanceAlongPath < other.length * 0.5 + minClearance) {
-            blocked = true;
-            break;
-          }
-        }
-      }
-      if (blocked) continue;
-
-      const maxSpeed = emKind === 'fire' ? 15.0 : 16.5;
-      const maxAccel = emKind === 'fire' ? 2.8 : 3.6;
-      const pathWrapper = makeVehiclePathWrapper(compiledPath);
-      const initialSpeed = maxSpeed * 0.55;
-      const startPt = sampleWithLateralOffset(pathWrapper, 0, 0, 0, initialSpeed, WHEELBASE_BY_CLASS[vClass], vClass);
-
-      this.vehicles.push({
-        id: this.nextVehicleId++,
-        vClass,
-        spriteKey: emKind === 'fire' ? '/assets/vehicles/truck-heavy.svg' : '/assets/vehicles/car-van-delivery.svg',
-        originArm: candidateArm,
-        destArm: compiledPath.destArmId,
-        turn,
-        laneIndex,
-        destLaneIndex: compiledPath.destLane,
-        lateralOffset: 0,
-        targetLateralOffset: 0,
-        lateralVelocity: 0,
-        steerAngle: 0,
-        wheelAngle: 0,
-        leanAngle: 0,
-        speedFactor: 1.0,
-        accelFactor: 1.0,
-        profile: 'aggressive',
-        archetype: emKind === 'fire' ? 'logistics' : 'courier',
-        tailgatePressure: 0,
-        reactionTimer: 0,
-        prevAccel: 0,
-        boxWaitTime: 0,
-        stuckTimer: 0,
-        reverseTimer: 0,
-        reverseCooldown: 0,
-        frustration: 0,
-        isReversing: false,
-        crossingMarking: false,
-        markedCrossCounted: false,
-        svoAngle: 0.1,
-        isConnected: true,
-        turnSignalActive: null,
-        signalLeadTimer: 0,
-        pendingLaneChangeDir: null,
-        wideSwingState: 'none',
-        occlusionPeekActive: false,
-        cautionTimer: 0,
-        redWaitTime: 0,
-        flankingHazard: 0,
-        yieldTargetId: undefined,
-        leaderId: undefined,
-        handshakePartnerId: undefined,
-        rhkAnticipating: false,
-        intentTag: 'cruise',
-        hardBrakeCounted: false,
-        yieldCounted: false,
-        yellowBoxCounted: false,
-        tailgateYieldCounted: false,
-        handshakeCounted: false,
-        willRunRed: true,
-        yellowCommitted: true,
-        respectsYellowBox: false,
-        stopCreepMeters: 0,
-        laneChangeCooldown: 1.5,
-        overtakeState: 'none',
-        isSlipLane: false,
-        isUTurn: compiledPath.isUTurn,
-        laneChangeDir: null,
-        isEmergency: true,
-        emergencyKind: emKind,
-        lockReason: emKind === 'fire' ? 'Pemadam Darurat' : 'Ambulans Darurat',
-        ...spec,
-        length,
-        width,
-        maxSpeed,
-        maxAccel,
-        comfortDecel: 3.4,
-        minGap: 2.0,
-        timeHeadway: 0.9,
-        speed: initialSpeed,
-        distanceAlongPath: 0,
-        totalPathLength: compiledPath.totalPathLength,
-        stopLineDist: compiledPath.stopLineDist,
-        exitLineDist: compiledPath.exitLineDist,
-        x: startPt.x,
-        y: startPt.y,
-        heading: startPt.heading,
-        prevX: startPt.x,
-        prevY: startPt.y,
-        prevHeading: startPt.heading,
-        hasExitedIntersection: false,
-        waitingTime: 0,
-        path: pathWrapper,
-        compiledPath,
-        pathKey: compiledPath.key,
-      });
-      return true;
-    }
-    return false;
+    return spawnEmergencyVehicleInSim(this.makeSpawnCtx(), armId, kind);
   }
 
   public toggleRoadworkAt(worldX: number, worldY: number): SideFrictionZone | null {
@@ -1238,106 +993,6 @@ export class TrafficSimulation {
     this.currentPhaseStartQueue = startQ;
   }
 
-  private pickMovementForArm(armId: string): MovementKind {
-    const armGeom = this.compiledTopology.armsById[armId];
-    if (!armGeom) return 'straight';
-
-    const avail: { kind: MovementKind; weight: number }[] = [];
-    if (armGeom.destByMovement.left && this.config.turnLeftPct > 0) {
-      avail.push({ kind: 'left', weight: this.config.turnLeftPct });
-    }
-    if (armGeom.destByMovement.straight && this.config.turnStraightPct > 0) {
-      avail.push({ kind: 'straight', weight: this.config.turnStraightPct });
-    }
-    if (armGeom.destByMovement.right && this.config.turnRightPct > 0) {
-      avail.push({ kind: 'right', weight: this.config.turnRightPct });
-    }
-    const uPct = this.config.uTurnPct ?? (armGeom.def.uTurnBay?.enabled ? 4 : 0);
-    if (armGeom.destByMovement.uturn && uPct > 0) {
-      avail.push({ kind: 'uturn', weight: uPct });
-    }
-
-    if (avail.length === 0) {
-      const anyKey = Object.keys(armGeom.destByMovement)[0] as MovementKind | undefined;
-      return anyKey ?? 'straight';
-    }
-    const sum = avail.reduce((s, a) => s + a.weight, 0);
-    let roll = this.rng() * sum;
-    for (const a of avail) {
-      roll -= a.weight;
-      if (roll <= 0) return a.kind;
-    }
-    return avail[avail.length - 1].kind;
-  }
-
-  private pickLaneForTurn(
-    armId: string,
-    turn: MovementKind,
-    vClass?: VehicleClass,
-    archetype?: string
-  ): number {
-    const armGeom = this.compiledTopology.armsById[armId];
-    const L = Math.max(1, armGeom?.def.inLanes ?? this.config.lanesPerDirection);
-    if (L === 1) return 0;
-    if (turn === 'left') return L - 1;
-    if (turn === 'right' || turn === 'uturn') return 0;
-
-    // Queue- & heavy-impedance-aware dynamic lane selection for straight traffic with archetype lane preference
-    const laneScores = new Array<number>(L).fill(0);
-    for (const v of this.vehicles) {
-      if (v.originArm !== armId || v.isSlipLane || v.distanceAlongPath >= v.stopLineDist) continue;
-      if (v.laneIndex < 0 || v.laneIndex >= L) continue;
-      let cost = v.vClass === 'heavy' ? 2.8 : v.vClass === 'car' ? 1.2 : 0.45;
-      if (v.turn === 'right' || v.turn === 'uturn') cost += 1.6;
-      if (v.speed < 1.5) cost += 1.4;
-      else if (v.speed < 4.5) cost += 0.5;
-      if (v.vClass === 'heavy' && v.speed < 5.5) cost += 2.2;
-      if (v.distanceAlongPath < 18.0) cost += 1.5;
-      laneScores[v.laneIndex] += cost;
-    }
-
-    const spawnTraits = vClass
-      ? getDriverTraits({
-          vClass,
-          archetype: archetype as DriverArchetype | undefined,
-          profile:
-            archetype === 'defensive' || archetype === 'transit'
-              ? 'cautious'
-              : archetype === 'hurried' || archetype === 'courier'
-                ? 'aggressive'
-                : 'normal',
-        })
-      : undefined;
-    const curbAff = spawnTraits?.curbLaneAffinity ?? 1.0;
-    const isBusBayArm = archetype === 'transit' && this.mapContext.busBayArms.includes(armId);
-
-    let bestLane = 0;
-    let bestScore = Infinity;
-    const startOffset = Math.floor(this.rng() * L);
-    for (let i = 0; i < L; i++) {
-      const lane = (startOffset + i) % L;
-      // Fix heavy lane bug: in LHT, heavy vehicles (BUS/TRK) strongly prefer the outer left curb lane (L - 1)
-      const heavyCruiseBias =
-        vClass === 'heavy' && lane === L - 1
-          ? -0.55 * curbAff - (isBusBayArm ? 0.5 : 0)
-          : vClass === 'heavy' && lane === 0
-            ? 0.35
-            : 0;
-      const archetypeBias =
-        lane === L - 1 && curbAff > 1.05
-          ? -0.55 * (curbAff - 0.8)
-          : lane === 0 && curbAff < 0.85
-            ? -0.45 * (1.2 - curbAff)
-            : 0;
-      const score = laneScores[lane] + heavyCruiseBias + archetypeBias + this.rng() * 0.2;
-      if (score < bestScore) {
-        bestScore = score;
-        bestLane = lane;
-      }
-    }
-    return bestLane;
-  }
-
   private spawnVehicles(dt: number): void {
     const env = this.envState;
     const rates: [VehicleClass, number][] = [
@@ -1353,7 +1008,7 @@ export class TrafficSimulation {
       if (rate <= 0) continue;
       this.spawnAccum[cls] += (rate / 60) * dt;
       while (this.spawnAccum[cls] >= 1) {
-        if (this.trySpawnOne(cls)) this.spawnAccum[cls] -= 1;
+        if (trySpawnOneInSim(this.makeSpawnCtx(), cls)) this.spawnAccum[cls] -= 1;
         else {
           this.spawnAccum[cls] = Math.min(this.spawnAccum[cls], 2);
           break;
@@ -1361,8 +1016,7 @@ export class TrafficSimulation {
       }
     }
 
-    // Occasional automatic emergency vehicle when enabled (only in adaptive or challenge modes
-    // so fixed-time baseline tests remain strictly periodic; manual spawn always works).
+    // Occasional automatic emergency vehicle when enabled (adaptive or challenge modes).
     if (this.config.emergencyEnabled !== false && (this.config.adaptiveSignal || this.activeChallenge !== null) && this.vehicles.length > 0) {
       let hasActiveEmergency = false;
       for (let i = 0; i < this.vehicles.length; i++) {
@@ -1380,235 +1034,6 @@ export class TrafficSimulation {
         }
       }
     }
-  }
-
-  private getEffectiveArmWeight(armId: string): number {
-    const base = this.config.customTopology
-      ? (this.compiledTopology.armsById[armId]?.def.demandWeight ?? 1)
-      : (this.config.armWeights?.[toLegacyArmId(armId)] ?? 1);
-    if (base <= 0) return 0;
-    const tidal = this.envState.tidalShift;
-    if (Math.abs(tidal) < 1e-3) return base;
-    // Morning positive tidal boosts north/west (inbound city); evening negative boosts south/east
-    const armGeom = this.compiledTopology.armsById[armId];
-    const dirSign = armGeom ? Math.sin(armGeom.angleRad - Math.PI / 4) : 0;
-    return Math.max(0.1, base * (1 - tidal * dirSign));
-  }
-
-  private pickWeightedArmOrder(): string[] {
-    const order = this.compiledTopology.armOrder;
-    const candidates: string[] = [];
-    for (let i = 0; i < order.length; i++) {
-      const armId = order[(this.armSpawnCursor + i) % order.length];
-      if (this.getEffectiveArmWeight(armId) > 0) candidates.push(armId);
-    }
-    if (candidates.length <= 1) return candidates;
-    const totalW = candidates.reduce((acc, armId) => acc + this.getEffectiveArmWeight(armId), 0);
-    let roll = this.rng() * totalW;
-    let firstIdx = 0;
-    for (let i = 0; i < candidates.length; i++) {
-      roll -= this.getEffectiveArmWeight(candidates[i]);
-      if (roll <= 0) {
-        firstIdx = i;
-        break;
-      }
-    }
-    return [...candidates.slice(firstIdx), ...candidates.slice(0, firstIdx)];
-  }
-
-  private trySpawnOne(vClass: VehicleClass): boolean {
-    const spec = VEHICLE_SPECS[vClass];
-    const discipline = computeDisciplineParams(this.config.driverDiscipline);
-    const armCandidates = this.pickWeightedArmOrder();
-    const myEffW = vClass === 'motor' ? 0.72 : spec.width;
-    const minClearance =
-      this.config.motorSwarmMode && vClass === 'motor'
-        ? spec.length + spec.minGap + 1.8
-        : spec.length + spec.minGap + 4.5;
-
-    const { profile, archetype, spriteKey } = resolveSpawnDriverIdentity(
-      vClass,
-      this.config,
-      this.envState,
-      this.rng
-    );
-
-    for (const armId of armCandidates) {
-      const armGeom = this.compiledTopology.armsById[armId];
-      if (!armGeom) continue;
-
-      const turn = this.pickMovementForArm(armId);
-      const useSlipLane = turn === 'left' && Boolean(this.compiledTopology.slipPathsByArm[armId]);
-      const laneIndex = useSlipLane
-        ? armGeom.def.inLanes - 1
-        : this.pickLaneForTurn(armId, turn, vClass, archetype);
-      const compiledPath: CompiledMovementPath | undefined = useSlipLane
-        ? this.compiledTopology.slipPathsByArm[armId]
-        : this.compiledTopology.pathLookup[armId]?.[turn]?.[laneIndex];
-      if (!compiledPath) continue;
-
-      const lw = armGeom.def.inLaneWidths[laneIndex] ?? getLaneWidth(this.config);
-      let lateralOffset = 0;
-      if (vClass === 'motor' && !useSlipLane) {
-        if (lw >= 3.1) {
-          if (turn === 'left') lateralOffset = this.rng() < 0.9 ? lw * 0.24 : lw * 0.1;
-          else if (turn === 'right' || turn === 'uturn') lateralOffset = this.rng() < 0.9 ? -lw * 0.24 : -lw * 0.1;
-          else if (this.config.motorSwarmMode) {
-            const cols = [-0.34 * lw, -0.11 * lw, 0.11 * lw, 0.34 * lw];
-            lateralOffset = cols[Math.floor(this.rng() * cols.length)];
-          } else {
-            lateralOffset = this.rng() < 0.5 ? -lw * 0.27 : lw * 0.27;
-          }
-        } else if (this.config.motorSwarmMode && lw >= 2.8) {
-          if (turn === 'left') lateralOffset = 0.52;
-          else if (turn === 'right' || turn === 'uturn') lateralOffset = -0.52;
-          else lateralOffset = this.rng() < 0.5 ? -0.52 : 0.52;
-        }
-      } else if (vClass === 'car') {
-        lateralOffset = (this.rng() - 0.5) * 0.16;
-      }
-
-      const myGlobalLat = getGlobalLat(laneIndex, lateralOffset, lw, armGeom.inLaneCenters);
-      let nearestAheadSpeed = Infinity;
-      let blocked = false;
-
-      for (const other of this.vehicles) {
-        if (other.originArm !== armId) continue;
-        const otherLat = getGlobalLat(other.laneIndex, other.lateralOffset, lw, armGeom.inLaneCenters);
-        const otherTargetLat = getGlobalLat(other.laneIndex, other.targetLateralOffset, lw, armGeom.inLaneCenters);
-        if (Math.min(Math.abs(myGlobalLat - otherLat), Math.abs(myGlobalLat - otherTargetLat)) < (myEffW + effClearanceWidth(other)) * 0.5 + 0.25) {
-          if (other.distanceAlongPath < other.length * 0.5 + minClearance) {
-            blocked = true;
-            break;
-          }
-          if (other.distanceAlongPath < 25) nearestAheadSpeed = Math.min(nearestAheadSpeed, other.speed);
-        }
-      }
-      if (blocked) continue;
-
-      const idxInOrder = this.compiledTopology.armOrder.indexOf(armId);
-      this.armSpawnCursor = (Math.max(0, idxInOrder) + 1) % this.compiledTopology.armOrder.length;
-      const traits = getDriverTraits({ profile, archetype, vClass });
-      const speedFactor = traits.speedMult * (0.95 + this.rng() * 0.1);
-      const accelFactor = traits.accelMult * (0.95 + this.rng() * 0.1);
-      const weatherSpeed = this.envState.weather.speedMult[vClass];
-      const initialSpeed = Math.min(spec.maxSpeed * speedFactor * weatherSpeed * 0.65, nearestAheadSpeed + 1.5);
-      const pathWrapper = makeVehiclePathWrapper(compiledPath);
-      const startPt = sampleWithLateralOffset(pathWrapper, 0, lateralOffset, 0, initialSpeed, WHEELBASE_BY_CLASS[vClass], vClass);
-
-      const classRedCap = vClass === 'motor' ? 0.92 : vClass === 'car' ? 0.75 : 0.25;
-      const baseRunRedProb = Math.min(classRedCap, traits.riskTolerance * classRedCap * 1.1);
-
-      const zoneDiscBoost = this.mapContext.cautionArms.includes(armId) ? this.mapContext.zoneDisciplineBoost : 0;
-      const effYellowBoxCompliance = Math.max(
-        0.05,
-        Math.min(0.99, (discipline.yellowBoxCompliance + zoneDiscBoost) * traits.yellowBoxComplianceMult)
-      );
-      const respectsYellowBox = this.rng() < effYellowBoxCompliance;
-      // Strictly 0 when discipline >= 0.65 so RHK pocket invariant remains clean
-      const stopCreepMeters =
-        discipline.discipline < 0.65 &&
-        discipline.stopLineCreepProb > 0 &&
-        this.rng() < Math.min(0.95, discipline.stopLineCreepProb * (0.65 + 0.35 * traits.stopCreepBias))
-          ? discipline.stopLineCreepMeters * traits.stopCreepBias * (0.5 + 0.5 * this.rng())
-          : 0;
-
-      const svoDeg =
-        archetype === 'defensive'
-          ? 26 + this.rng() * 19
-          : archetype === 'transit'
-            ? 24 + this.rng() * 18
-            : archetype === 'logistics'
-              ? 18 + this.rng() * 18
-              : archetype === 'commuter'
-                ? 12 + this.rng() * 20
-                : archetype === 'courier'
-                  ? 6 + this.rng() * 14
-                  : this.rng() * 14;
-      const svoAngle = (svoDeg * Math.PI) / 180;
-      const isConnected = this.rng() < (this.config.connectedVehicleRatio ?? 0);
-
-      this.vehicles.push({
-        id: this.nextVehicleId++,
-        vClass,
-        spriteKey,
-        originArm: armId,
-        destArm: compiledPath.destArmId,
-        turn,
-        laneIndex,
-        destLaneIndex: compiledPath.destLane,
-        lateralOffset,
-        targetLateralOffset: lateralOffset,
-        lateralVelocity: 0,
-        steerAngle: 0,
-        speedFactor,
-        accelFactor,
-        profile,
-        archetype,
-        tailgatePressure: 0,
-        reactionTimer: 0,
-        prevAccel: 0,
-        boxWaitTime: 0,
-        stuckTimer: 0,
-        reverseTimer: 0,
-        reverseCooldown: 0,
-        frustration: 0,
-        isReversing: false,
-        crossingMarking: false,
-        markedCrossCounted: false,
-        svoAngle,
-        isConnected,
-        turnSignalActive: null,
-        signalLeadTimer: 0,
-        pendingLaneChangeDir: null,
-        wideSwingState: 'none',
-        occlusionPeekActive: false,
-        cautionTimer: 0,
-        redWaitTime: 0,
-        flankingHazard: 0,
-        yieldTargetId: undefined,
-        leaderId: undefined,
-        handshakePartnerId: undefined,
-        rhkAnticipating: false,
-        intentTag: 'cruise',
-        hardBrakeCounted: false,
-        yieldCounted: false,
-        yellowBoxCounted: false,
-        tailgateYieldCounted: false,
-        handshakeCounted: false,
-        willRunRed: this.rng() < Math.min(0.95, baseRunRedProb * discipline.redLightRunMult),
-        yellowCommitted: false,
-        respectsYellowBox,
-        stopCreepMeters,
-        laneChangeCooldown: 0.6,
-        overtakeState: 'none',
-        isSlipLane: useSlipLane,
-        isUTurn: compiledPath.isUTurn,
-        laneChangeDir: null,
-        ...spec,
-        speed: initialSpeed,
-        distanceAlongPath: 0,
-        totalPathLength: compiledPath.totalPathLength,
-        stopLineDist: compiledPath.stopLineDist,
-        exitLineDist: compiledPath.exitLineDist,
-        x: startPt.x,
-        y: startPt.y,
-        heading: startPt.heading,
-        prevX: startPt.x,
-        prevY: startPt.y,
-        prevHeading: startPt.heading,
-        wheelAngle: 0,
-        leanAngle: 0,
-        lockReason: 'Melaju Bebas',
-        hasExitedIntersection: false,
-        waitingTime: 0,
-        path: pathWrapper,
-        compiledPath,
-        pathKey: compiledPath.key,
-      });
-      return true;
-    }
-    return false;
   }
 
   private getMovementSignal(armId: string, movement: MovementKind, isSlipLane?: boolean): MovementSignalState {
@@ -3540,284 +2965,51 @@ export class TrafficSimulation {
   }
 
   public getSnapshot(): SimSnapshot {
-    const queueByArm: Record<ArmId, number> = { north: 0, east: 0, south: 0, west: 0 };
-    const queueByArmId: Record<string, number> = {};
-    for (const id of this.compiledTopology.armOrder) queueByArmId[id] = 0;
-
-    const activeByArch: Record<DriverArchetype, number> = {
-      defensive: 0,
-      commuter: 0,
-      hurried: 0,
-      courier: 0,
-      transit: 0,
-      logistics: 0,
-    };
-    let activeQueueCount = 0;
-    let boxStuckCount = 0;
-    for (const v of this.vehicles) {
-      activeByArch[getDriverTraits(v).archetype] += 1;
-      if (v.distanceAlongPath < v.stopLineDist && v.speed < QUEUE_SPEED_THRESHOLD) {
-        queueByArmId[v.originArm] = (queueByArmId[v.originArm] ?? 0) + 1;
-        if (v.originArm === 'north' || v.originArm === 'east' || v.originArm === 'south' || v.originArm === 'west') {
-          queueByArm[v.originArm] += 1;
-        }
-        activeQueueCount += 1;
-      }
-      if (
-        !v.isSlipLane &&
-        !v.isUTurn &&
-        v.distanceAlongPath + v.length * 0.5 > v.stopLineDist + 0.05 &&
-        !v.hasExitedIntersection &&
-        (v.boxWaitTime ?? 0) >= 2.0
-      ) {
-        boxStuckCount += 1;
-      }
-    }
-
-    const activePhase = this.phases[this.activePhaseIndex];
-    const primaryArmId = activePhase?.permissions[0]?.armId ?? ARM_ORDER[this.activePhaseIndex % 4];
-    const activeArm = toLegacyArmId(primaryArmId);
-
-    const armColors: Record<string, SignalColor> = {};
-    const armRightArrowColors: Record<string, SignalColor | undefined> = {};
-    for (const armId of this.compiledTopology.armOrder) {
-      armColors[armId] = this.getArmDisplayColor(armId);
-      armRightArrowColors[armId] = this.getArmRightArrowColor(armId);
-    }
-
-    const avgWaitTime = this.exitedWaitCount > 0 ? +(this.totalExitedWaitTime / this.exitedWaitCount).toFixed(1) : 0;
-    const maxWaitTime = +this.maxWaitTimeObserved.toFixed(1);
-    const throughputPerHour = this.simTime > 1 ? Math.round((this.totalExitedAllTime / this.simTime) * 3600) : 0;
-
-    // Rolling 60s window metrics for non-stationary Time-of-Day curves
-    const rollingWindowSec = Math.min(60, Math.max(1, this.simTime));
-    const rollingThroughputPerHour =
-      this.simTime > 2 ? Math.round((this.rollingExits.length / rollingWindowSec) * 3600) : throughputPerHour;
-    const rollingAvgWaitTime =
-      this.rollingExits.length > 0
-        ? +(this.rollingExits.reduce((s, r) => s + r.wait, 0) / this.rollingExits.length).toFixed(1)
-        : avgWaitTime;
-
-    const pedestriansSnap = this.pedestrians.getPedestrians();
-    const sideFrictionSnap = this.sideFriction.getZones();
-    const incidentsSnap = this.incidents.getIncidents();
-    let totalHardBrakes = 0;
-    for (const arch of ARCHETYPE_ORDER) {
-      totalHardBrakes += this.archetypeStats[arch].hardBrakes;
-    }
-    const nearMissCount = this.incidents.getNearMissCount();
-    const incidentCount = this.incidents.getIncidentCount();
-    const comboState = this.eventDirector.getComboState();
-    const activeDirectorEvent = this.eventDirector.getActiveEvent();
-    const detectorLoops = sampleDetectorLoops(this.vehicles, this.compiledTopology);
-    const gameplay = computeGameplayMetrics({
-      avgWaitSec: avgWaitTime,
-      maxWaitSec: maxWaitTime,
-      throughputPerHour,
-      totalExited: this.totalExitedAllTime,
-      nearMissCount,
-      incidentCount,
-      hardBrakeCount: totalHardBrakes,
-      activeQueue: activeQueueCount,
-      boxStuckCount,
-      stopGoEvents: this.stopGoEvents,
+    return buildSimSnapshot({
+      config: this.config,
+      compiledTopology: this.compiledTopology,
+      phases: this.phases,
+      activePhaseIndex: this.activePhaseIndex,
+      activeColor: this.activeColor,
+      phaseRemaining: this.phaseRemaining,
+      phaseElapsed: this.phaseElapsed,
+      cycleNumber: this.cycleNumber,
+      signalMode: this.signalMode,
+      holdArmId: this.holdArmId,
+      vehicles: this.vehicles,
       simTime: this.simTime,
+      currentPhaseExited: this.currentPhaseExited,
+      currentCycleExited: this.currentCycleExited,
+      totalExitedAllTime: this.totalExitedAllTime,
+      totalExitedWaitTime: this.totalExitedWaitTime,
+      exitedWaitCount: this.exitedWaitCount,
+      maxWaitTimeObserved: this.maxWaitTimeObserved,
+      rollingExits: this.rollingExits,
+      carOvertakeCount: this.carOvertakeCount,
+      oncomingOvertakeCount: this.oncomingOvertakeCount,
+      yieldConflictCount: this.yieldConflictCount,
+      yellowBoxHoldCount: this.yellowBoxHoldCount,
+      reverseRecoveryCount: this.reverseRecoveryCount,
+      markingCrossCount: this.markingCrossCount,
+      emergencyServedCount: this.emergencyServedCount,
+      emergencyPreemption: this.emergencyPreemption,
+      stopGoEvents: this.stopGoEvents,
       activeChallenge: this.activeChallenge,
       challengeElapsed: this.challengeElapsed,
-      comboCount: comboState.comboCount,
-      comboMultiplier: comboState.comboMultiplier,
-      maxCombo: comboState.maxCombo,
-      scoreTotal: comboState.scoreTotal,
-      activeEventLabel: activeDirectorEvent?.label,
-      activeEventRemaining: activeDirectorEvent?.remainingSec,
-      interventionCooldownSec: +this.interventionCooldownSec.toFixed(1),
+      interventionCooldownSec: this.interventionCooldownSec,
+      playerVehicleId: this.playerVehicleId,
+      physicsAlpha: this.getPhysicsAlpha(),
+      archetypeStats: this.archetypeStats,
+      envState: this.envState,
+      frictionGrid: this.frictionGrid,
+      pedestrians: this.pedestrians,
+      sideFriction: this.sideFriction,
+      incidents: this.incidents,
+      eventDirector: this.eventDirector,
+      phaseHistory: this.phaseHistory,
+      cycleHistory: this.cycleHistory,
+      getArmDisplayColor: (armId) => this.getArmDisplayColor(armId),
+      getArmRightArrowColor: (armId) => this.getArmRightArrowColor(armId),
     });
-
-    return {
-      config: { ...this.config },
-      signal: {
-        activeArm,
-        activeColor: this.activeColor,
-        phaseRemaining: Math.max(0, this.phaseRemaining),
-        phaseElapsed: this.phaseElapsed,
-        cycleNumber: this.cycleNumber,
-        armLights: {
-          north: armColors.north ?? 'red',
-          east: armColors.east ?? 'red',
-          south: armColors.south ?? 'red',
-          west: armColors.west ?? 'red',
-        },
-        multiPhase: {
-          activePhaseIndex: this.activePhaseIndex,
-          activePhaseLabel: activePhase?.label ?? activeArm,
-          phaseCount: this.phases.length,
-          armColors,
-          armRightArrowColors,
-        },
-        mode: this.signalMode,
-        holdArmId: this.holdArmId,
-        detectorLoops,
-      },
-      vehicles: this.vehicles.map((v) => {
-        const {
-          path: _p,
-          compiledPath: _cp,
-          pathKey: _pk,
-          targetLateralOffset: _t,
-          lateralVelocity: _lv,
-          steerAngle: _sa,
-          speedFactor: _sf,
-          accelFactor: _af,
-          reactionTimer: _rt,
-          prevAccel: _pa,
-          boxWaitTime: _bw,
-          willRunRed: _wr,
-          yellowCommitted: _yc,
-          respectsYellowBox: _ryb,
-          stopCreepMeters: _scm,
-          laneChangeCooldown: _lcc,
-          overtakeTimer: _ot,
-          stuckTimer: _st,
-          reverseTimer: _rtm,
-          reverseCooldown: _rcd,
-          reverseSteerDir: _rsd,
-          markedCrossCounted: _mcc,
-          turnSignalActive: _tsa,
-          signalLeadTimer: _slt,
-          redWaitTime: _rwt,
-          hardBrakeCounted: _hbc,
-          yieldCounted: _ycnt,
-          yellowBoxCounted: _ybc,
-          tailgateYieldCounted: _tyc,
-          handshakeCounted: _hsc,
-          speedAccum: _sacc,
-          speedSamples: _ssmp,
-          frustrationAccum: _facc,
-          frustrationSamples: _fsmp,
-          ...rest
-        } = v;
-        return {
-          ...rest,
-          archetype: getDriverTraits(v).archetype,
-          frustration: +(v.frustration ?? 0).toFixed(2),
-          turnSignal: getEffectiveBlinkerDir(v),
-          occlusionPeekActive: Boolean(v.occlusionPeekActive),
-          wideSwingState: v.wideSwingState ?? 'none',
-          tailgatePressure: +(v.tailgatePressure ?? 0).toFixed(2),
-          cautionTimer: +(v.cautionTimer ?? 0).toFixed(2),
-          pendingLaneChangeDir: v.pendingLaneChangeDir ?? null,
-          overtakeTargetId: v.overtakeTargetId,
-          yieldTargetId: v.yieldTargetId,
-          leaderId: v.leaderId,
-          handshakePartnerId: v.handshakePartnerId,
-          flankingHazard: +(v.flankingHazard ?? 0).toFixed(2),
-          rhkAnticipating: Boolean(v.rhkAnticipating),
-          svoAngle: v.svoAngle !== undefined ? +v.svoAngle.toFixed(3) : undefined,
-          intentTag: v.intentTag ?? 'cruise',
-          prevX: v.prevX ?? v.x,
-          prevY: v.prevY ?? v.y,
-          prevHeading: v.prevHeading ?? v.heading,
-          wheelAngle: v.wheelAngle !== undefined ? +v.wheelAngle.toFixed(3) : 0,
-          leanAngle: v.leanAngle !== undefined ? +v.leanAngle.toFixed(3) : 0,
-          trailerX: v.trailerX,
-          trailerY: v.trailerY,
-          trailerHeading: v.trailerHeading,
-          trailerLength: v.trailerLength,
-          trailerWidth: v.trailerWidth,
-          isEmergency: Boolean(v.isEmergency),
-          emergencyKind: v.emergencyKind,
-          lockReason: v.lockReason ?? 'Melaju Bebas',
-          blockerId: v.blockerId,
-          ttcMin: v.ttcMin !== undefined ? +v.ttcMin.toFixed(2) : undefined,
-          inIncidentId: v.inIncidentId,
-          vx: v.vx !== undefined ? +v.vx.toFixed(2) : undefined,
-          vy: v.vy !== undefined ? +v.vy.toFixed(2) : undefined,
-          angularVel: v.angularVel !== undefined ? +v.angularVel.toFixed(3) : undefined,
-          slipAngle: v.slipAngle !== undefined ? +v.slipAngle.toFixed(3) : undefined,
-          slipRatio: v.slipRatio !== undefined ? +v.slipRatio.toFixed(3) : undefined,
-          gLat: v.gLat !== undefined ? +v.gLat.toFixed(2) : undefined,
-          gLon: v.gLon !== undefined ? +v.gLon.toFixed(2) : undefined,
-          throttle: v.throttle !== undefined ? +v.throttle.toFixed(2) : undefined,
-          brake: v.brake !== undefined ? +v.brake.toFixed(2) : undefined,
-          gear: v.gear,
-          rpmRatio: v.rpmRatio !== undefined ? +v.rpmRatio.toFixed(2) : undefined,
-          loadFactor: v.loadFactor !== undefined ? +v.loadFactor.toFixed(2) : undefined,
-          isPlayerControlled: Boolean(v.isPlayerControlled),
-          damage: v.damage !== undefined ? +v.damage.toFixed(2) : undefined,
-          impactTimer: v.impactTimer !== undefined ? +v.impactTimer.toFixed(2) : undefined,
-        };
-      }),
-      stats: {
-        simTime: this.simTime,
-        currentPhaseExited: { ...this.currentPhaseExited },
-        currentCycleExited: { ...this.currentCycleExited },
-        totalExitedAllTime: this.totalExitedAllTime,
-        avgWaitTime,
-        maxWaitTime,
-        throughputPerHour,
-        rollingThroughputPerHour,
-        rollingAvgWaitTime,
-        boxStuckCount,
-        activeQueueCount,
-        queueByArm,
-        queueByArmId,
-        carOvertakeCount: this.carOvertakeCount,
-        oncomingOvertakeCount: this.oncomingOvertakeCount,
-        yieldConflictCount: this.yieldConflictCount,
-        yellowBoxHoldCount: this.yellowBoxHoldCount,
-        reverseRecoveryCount: this.reverseRecoveryCount,
-        markingCrossCount: this.markingCrossCount,
-        nearMissCount,
-        incidentCount,
-        activeIncidentCount: incidentsSnap.length,
-        pedestriansCrossedCount: this.pedestrians.getTotalCrossed(),
-        activePedestrianCount: pedestriansSnap.length,
-        activeSideFrictionCount: sideFrictionSnap.length,
-        emergencyServedCount: this.emergencyServedCount,
-        emergencyPreemption: { ...this.emergencyPreemption },
-        gameplay,
-        activeDirectorEvent,
-        playerVehicleId: this.playerVehicleId,
-        physicsAlpha: this.getPhysicsAlpha(),
-        driverStats: ARCHETYPE_ORDER.reduce((acc, arch) => {
-          const st = this.archetypeStats[arch];
-          acc[arch] = {
-            exited: st.exited,
-            totalWait: +st.totalWait.toFixed(1),
-            avgWait: st.exited > 0 ? +(st.totalWait / st.exited).toFixed(1) : 0,
-            overtakes: st.overtakes,
-            markingCrosses: st.markingCrosses,
-            activeCount: activeByArch[arch],
-            hardBrakes: st.hardBrakes,
-            yieldsGiven: st.yieldsGiven,
-            yellowBoxHolds: st.yellowBoxHolds,
-            tailgateYields: st.tailgateYields,
-            handshakes: st.handshakes,
-            avgFrustration:
-              st.frustrationSamples > 0 ? +(st.frustrationSum / st.frustrationSamples).toFixed(2) : 0,
-            avgSpeed: st.speedSamples > 0 ? +(st.speedSum / st.speedSamples).toFixed(2) : 0,
-          };
-          return acc;
-        }, {} as Record<DriverArchetype, ArchetypeStat>),
-        environment: {
-          timeMode: this.envState.timeMode,
-          clockHour: this.envState.clockHour,
-          clockLabel: this.envState.clockLabel,
-          periodLabel: this.envState.periodLabel,
-          demandMultiplier: +this.envState.demandMultiplier.toFixed(2),
-          weather: this.envState.weather.condition,
-          weatherLabel: this.envState.weather.label,
-          friction: this.envState.weather.friction,
-          rainIntensity: this.envState.weather.rainIntensity,
-          ambientDarkness: this.envState.ambientDarkness,
-        },
-        phaseHistory: [...this.phaseHistory],
-        cycleHistory: [...this.cycleHistory],
-      },
-      frictionGrid: this.frictionGrid.toSnapshot(),
-      pedestrians: pedestriansSnap,
-      sideFrictionZones: sideFrictionSnap,
-      incidents: incidentsSnap,
-    };
   }
 }

@@ -1,12 +1,12 @@
-import { runAbComparison } from './abComparison';
-import { BoxReservationManager } from './boxReservation';
-import { ConstraintArbitrator } from './constraintArbitrator';
-import { computeGameplayMetrics, computeLosGrade, SCENARIO_CHALLENGES } from './gameplayMetrics';
-import { DEFAULT_OBSERVATIONS, evaluateGroundTruth } from './groundTruth';
-import { TrafficSimulation } from './simulation';
-import { DEFAULT_CONFIG } from './constants';
-import { computeRearAxleOffTrackingOffset, stepBicycleHeading, updateArticulatedTrailer, updateMotorcycleLean } from './vehicleKinematics';
-import { soundEngine } from '../utils/soundEngine';
+import { runAbComparison } from '../abComparison';
+import { BoxReservationManager } from '../boxReservation';
+import { ConstraintArbitrator } from '../constraintArbitrator';
+import { computeGameplayMetrics, computeLosGrade, SCENARIO_CHALLENGES } from '../gameplayMetrics';
+import { DEFAULT_OBSERVATIONS, evaluateGroundTruth } from '../groundTruth';
+import { TrafficSimulation } from '../simulation';
+import { DEFAULT_CONFIG } from '../constants';
+import { computeRearAxleOffTrackingOffset, stepBicycleHeading, updateArticulatedTrailer, updateMotorcycleLean } from '../vehicleKinematics';
+import { soundEngine } from '../../utils/soundEngine';
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) {

@@ -1,14 +1,14 @@
-import { DEFAULT_CONFIG, TrafficSimulation } from './simulation';
-import { GIWANGAN_TOPOLOGY, STATIC_SAMPLING_BLUEPRINTS, cloneTopology } from './samplingBlueprints';
-import { compileTopology } from './topologyBuilder';
-import { evaluateEnvironment, WEATHER_PROFILES } from './environmentDynamics';
-import { computeDisciplineParams, evaluateBlinkerIntentPocket } from './conflictResolver';
-import { computeIidmAcceleration } from './longitudinalAI';
-import { evaluateVehiclePerceptionProfile, isOccludedByHeavyVehicle } from './perceptionAI';
-import { computeHeavyWideTurnTargetOffset } from './steeringAI';
-import { type SimVehicle } from './behaviors';
-import { validateTopology, addArmToTopology, applyModuleToArm } from '../draw/drawStore';
-import { SimConfig } from './types';
+import { DEFAULT_CONFIG, TrafficSimulation } from '../simulation';
+import { GIWANGAN_TOPOLOGY, STATIC_SAMPLING_BLUEPRINTS, cloneTopology } from '../samplingBlueprints';
+import { compileTopology } from '../topologyBuilder';
+import { evaluateEnvironment, WEATHER_PROFILES } from '../environmentDynamics';
+import { computeDisciplineParams, evaluateBlinkerIntentPocket } from '../conflictResolver';
+import { computeIidmAcceleration } from '../longitudinalAI';
+import { evaluateVehiclePerceptionProfile, isOccludedByHeavyVehicle } from '../perceptionAI';
+import { computeHeavyWideTurnTargetOffset } from '../steeringAI';
+import { type SimVehicle } from '../behaviors';
+import { validateTopology, addArmToTopology, applyModuleToArm } from '../../draw/drawStore';
+import { SimConfig } from '../types';
 
 function assert(cond: boolean, msg: string) {
   if (!cond) {

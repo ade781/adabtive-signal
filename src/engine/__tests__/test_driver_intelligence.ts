@@ -1,10 +1,10 @@
-import { exportSimulationReportXlsx } from '../utils/reportExporter';
-import { type SimVehicle, assignReactionWave } from './behaviors';
+import { exportSimulationReportXlsx } from '../../utils/reportExporter';
+import { type SimVehicle, assignReactionWave } from '../behaviors';
 import {
   computeDisciplineParams,
   evaluateBlinkerIntentPocket,
   evaluateZipperMergeGiveWay,
-} from './conflictResolver';
+} from '../conflictResolver';
 import {
   ARCHETYPE_ORDER,
   ARCHETYPE_TRAITS,
@@ -12,20 +12,20 @@ import {
   computeContextualBehaviorMod,
   getDriverTraits,
   resolveSpawnDriverIdentity,
-} from './driverIntelligence';
-import { DEFAULT_ENVIRONMENT, WEATHER_PROFILES, evaluateEnvironment } from './environmentDynamics';
+} from '../driverIntelligence';
+import { DEFAULT_ENVIRONMENT, WEATHER_PROFILES, evaluateEnvironment } from '../environmentDynamics';
 import {
   computeIidmAcceleration,
   computeMultiAnticipativeLeader,
   evaluateGlosaAndPlatoonDischarge,
   smoothLongitudinalAccel,
-} from './longitudinalAI';
-import { evaluateMotorcycleCorridorTarget } from './motorcycleAI';
-import { evaluateOcclusionPeekingCap, evaluateVehiclePerceptionProfile } from './perceptionAI';
-import { DEFAULT_CONFIG, TrafficSimulation } from './simulation';
-import { computeCurvatureTargetSpeed, computePurePursuitLateralStep } from './steeringAI';
-import { compileTopology, simConfigToTopology } from './topologyBuilder';
-import { SimConfig } from './types';
+} from '../longitudinalAI';
+import { evaluateMotorcycleCorridorTarget } from '../motorcycleAI';
+import { evaluateOcclusionPeekingCap, evaluateVehiclePerceptionProfile } from '../perceptionAI';
+import { DEFAULT_CONFIG, TrafficSimulation } from '../simulation';
+import { computeCurvatureTargetSpeed, computePurePursuitLateralStep } from '../steeringAI';
+import { compileTopology, simConfigToTopology } from '../topologyBuilder';
+import { SimConfig } from '../types';
 
 function assert(cond: boolean, msg: string) {
   if (!cond) {
