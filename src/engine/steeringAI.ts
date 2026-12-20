@@ -2,6 +2,13 @@ import { effClearanceWidth, getGlobalLat, SimVehicle } from './behaviors';
 import { getDriverTraits } from './driverIntelligence';
 import { WeatherPhysicsProfile } from './environmentDynamics';
 import { sampleWithLateralOffset } from './geometry';
+import {
+  buildTrailerOBB,
+  buildVehicleOBB,
+  OBB2D,
+  OBBManifold,
+  testOBBOverlapSAT,
+} from './obbCollision';
 import { SpatialHashGrid } from './spatialHash';
 import { CompiledArmGeometry, CompiledMovementPath } from './topologyTypes';
 import { VehicleClass } from './types';
@@ -989,4 +996,263 @@ export function computeHeavyWideTurnTargetOffset(
   }
 
   return { wideOffset: candOffset, state: 'pre_swing' };
+}
+
+const _obbA: OBB2D = { x: 0, y: 0, halfL: 0, halfW: 0, cosH: 1, sinH: 0 };
+const _obbB: OBB2D = { x: 0, y: 0, halfL: 0, halfW: 0, cosH: 1, sinH: 0 };
+const _obbTrailer: OBB2D = { x: 0, y: 0, halfL: 0, halfW: 0, cosH: 1, sinH: 0 };
+const _obbManifold: OBBManifold = { nx: 0, ny: 0, penetration: 0, contactX: 0, contactY: 0 };
+
+const INV_MASS_WEIGHT_BY_CLASS: Record<VehicleClass, number> = {
+  motor: 1.0,
+  car: 0.65,
+  heavy: 0.25,
+};
+
+/**
+ * 2D Pure Pursuit bicycle steering controller along any arc-length parameterized path.
+ * Targets a dynamic lookahead point shifted laterally along Canvas Y-down LHT outward-left normal
+ * `(sin h, -cos h)`, converts Pure Pursuit curvature `2*sin(alpha)/L_d` to front-wheel angle
+ * `atan(kappa * wheelbase)`, and clamps by class max steer & weather-scaled steering rate.
+ */
+export function computePurePursuit2DSteer(
+  v: SimVehicle,
+  path: { totalPathLength: number; sample: (d: number) => { x: number; y: number; heading: number } },
+  desiredLatOffset: number,
+  dt: number,
+  weather: WeatherPhysicsProfile
+): { steerAngle: number; targetX: number; targetY: number } {
+  const traits = getDriverTraits(v);
+  const wheelbase = WHEELBASE_BY_CLASS[v.vClass];
+  const speed = Math.max(0, v.speed);
+  const effSpeed = v.isReversing ? Math.max(speed, 2.0) : speed;
+
+  const rawLookahead =
+    effSpeed * (v.vClass === 'heavy' ? 0.68 : v.vClass === 'car' ? 0.56 : 0.48) +
+    wheelbase * 1.15;
+  const lookahead = Math.max(
+    v.vClass === 'motor' ? 2.2 : v.vClass === 'heavy' ? 4.2 : 3.0,
+    Math.min(18.0, rawLookahead * traits.lookaheadMult)
+  );
+
+  const rawTargetDist = v.distanceAlongPath + (v.isReversing ? -lookahead : lookahead);
+  const clampedDist = Math.max(0, Math.min(path.totalPathLength, rawTargetDist));
+  const sample = path.sample(clampedDist);
+  const overshoot = rawTargetDist - clampedDist;
+
+  // Extend straight along tangent when lookahead runs past path bounds to avoid target collapse
+  const baseX = sample.x + Math.cos(sample.heading) * overshoot;
+  const baseY = sample.y + Math.sin(sample.heading) * overshoot;
+  // Canvas Y-down LHT outward-left normal of heading is (sin h, -cos h)
+  const targetX = baseX + Math.sin(sample.heading) * desiredLatOffset;
+  const targetY = baseY - Math.cos(sample.heading) * desiredLatOffset;
+
+  const dx = targetX - v.x;
+  const dy = targetY - v.y;
+  const cosH = Math.cos(v.heading);
+  const sinH = Math.sin(v.heading);
+  const localFwd = dx * cosH + dy * sinH;
+  const localRight = -dx * sinH + dy * cosH; // +right = CW (+steer), -left = CCW (-steer) in Canvas Y-down
+  const distToTarget = Math.hypot(localFwd, localRight);
+
+  const maxSteer = v.vClass === 'motor' ? 0.48 : v.vClass === 'car' ? 0.4 : 0.34;
+  let desiredSteer = 0;
+  if (distToTarget > 1e-3) {
+    const effLd = Math.max(wheelbase * 0.85, distToTarget);
+    const alpha = v.isReversing
+      ? Math.atan2(localRight, Math.max(0.5, -localFwd))
+      : Math.atan2(localRight, localFwd);
+    const kappa = (2 * Math.sin(alpha)) / effLd;
+    desiredSteer = Math.max(-maxSteer, Math.min(maxSteer, Math.atan(kappa * wheelbase)));
+  }
+
+  const prevSteer = v.steerAngle ?? 0;
+  const safeDt = dt > 0 && Number.isFinite(dt) ? dt : 0;
+  const maxSteerRate =
+    (v.vClass === 'motor' ? 3.2 : v.vClass === 'car' ? 2.4 : 1.5) *
+    traits.steerRateMult *
+    Math.max(0.25, weather.friction);
+  const maxDelta = maxSteerRate * safeDt;
+  const steerDelta = Math.max(-maxDelta, Math.min(maxDelta, desiredSteer - prevSteer));
+  const steerAngle = Math.max(-maxSteer, Math.min(maxSteer, prevSteer + steerDelta));
+
+  return { steerAngle, targetX, targetY };
+}
+
+/**
+ * Zero-GC 2D OBB/SAT separation across ALL vehicles in ALL zones (including intersection box,
+ * exit legs, reversing, slip lanes, U-turns, and active heavy vehicle trailer OBBs).
+ * Returns count of resolved overlapping pairs.
+ */
+export function resolveAllZoneOBBSeparation(
+  vehicles: SimVehicle[],
+  spatialHash: SpatialHashGrid,
+  queryBuf: SimVehicle[],
+  maxPushPerStep = 0.14
+): number {
+  const n = vehicles.length;
+  if (n < 2) return 0;
+
+  const cap = Number.isFinite(maxPushPerStep) && maxPushPerStep > 0 ? maxPushPerStep : 0.14;
+  spatialHash.rebuild(vehicles);
+
+  let resolvedPairs = 0;
+
+  for (let i = 0; i < n; i++) {
+    const a = vehicles[i];
+    buildVehicleOBB(a, _obbA);
+    const hasTrailerA = a.vClass === 'heavy' && buildTrailerOBB(a, _obbTrailer);
+    const searchRadius = hasTrailerA
+      ? Math.max(14.0, a.length + (a.trailerLength ?? 8.0) + 8.0)
+      : Math.max(10.5, a.length + 7.5);
+
+    spatialHash.queryRadius(a.x, a.y, searchRadius, queryBuf);
+
+    for (let j = 0; j < queryBuf.length; j++) {
+      const b = queryBuf[j];
+      if (b.id === a.id) continue;
+
+      let bObbBuilt = false;
+
+      // 1. Vehicle-vs-vehicle separation (unordered pair checked once)
+      if (b.id > a.id) {
+        buildVehicleOBB(b, _obbB);
+        bObbBuilt = true;
+        if (testOBBOverlapSAT(_obbA, _obbB, _obbManifold) && _obbManifold.penetration > 1e-4) {
+          let nx = _obbManifold.nx;
+          let ny = _obbManifold.ny;
+          const dx = _obbB.x - _obbA.x;
+          const dy = _obbB.y - _obbA.y;
+          if (dx * nx + dy * ny < 0) {
+            nx = -nx;
+            ny = -ny;
+          }
+
+          const push = Math.min(_obbManifold.penetration, cap);
+          const wA = INV_MASS_WEIGHT_BY_CLASS[a.vClass];
+          const wB = INV_MASS_WEIGHT_BY_CLASS[b.vClass];
+          const invSumW = 1 / (wA + wB);
+          const magA = push * (wA * invSumW);
+          const magB = push * (wB * invSumW);
+
+          const shiftAX = -nx * magA;
+          const shiftAY = -ny * magA;
+          const shiftBX = nx * magB;
+          const shiftBY = ny * magB;
+
+          a.x += shiftAX;
+          a.y += shiftAY;
+          b.x += shiftBX;
+          b.y += shiftBY;
+
+          if (!a.isPlayerControlled) {
+            a.lateralOffset += shiftAX * _obbA.sinH - shiftAY * _obbA.cosH;
+          }
+          if (!b.isPlayerControlled) {
+            b.lateralOffset += shiftBX * _obbB.sinH - shiftBY * _obbB.cosH;
+          }
+
+          _obbA.x = a.x;
+          _obbA.y = a.y;
+          _obbB.x = b.x;
+          _obbB.y = b.y;
+          resolvedPairs++;
+        }
+      }
+
+      // 2. Heavy trailer vs intruding vehicle (nudge ONLY the intruding vehicle away)
+      if (hasTrailerA) {
+        if (!bObbBuilt) {
+          buildVehicleOBB(b, _obbB);
+        }
+        const tdx = _obbB.x - _obbTrailer.x;
+        const tdy = _obbB.y - _obbTrailer.y;
+        const maxR = _obbTrailer.halfL + _obbTrailer.halfW + _obbB.halfL + _obbB.halfW;
+        if (tdx * tdx + tdy * tdy < maxR * maxR) {
+          if (testOBBOverlapSAT(_obbTrailer, _obbB, _obbManifold) && _obbManifold.penetration > 1e-4) {
+            let nx = _obbManifold.nx;
+            let ny = _obbManifold.ny;
+            if (tdx * nx + tdy * ny < 0) {
+              nx = -nx;
+              ny = -ny;
+            }
+            const push = Math.min(_obbManifold.penetration, cap);
+            const shiftBX = nx * push;
+            const shiftBY = ny * push;
+            b.x += shiftBX;
+            b.y += shiftBY;
+            if (!b.isPlayerControlled) {
+              b.lateralOffset += shiftBX * _obbB.sinH - shiftBY * _obbB.cosH;
+            }
+            resolvedPairs++;
+          }
+        }
+      }
+    }
+  }
+
+  return resolvedPairs;
+}
+
+/**
+ * Computes extra lateral clearance buffer and gentle speed cap when near a turning heavy vehicle
+ * with an active articulated trailer, helping adjacent traffic avoid swinging tail clips.
+ */
+export function computeTrailerTailSwingHazard(
+  v: SimVehicle,
+  neighbors: readonly SimVehicle[]
+): { latBuffer: number; speedCap: number } {
+  let latBuffer = 0;
+  let speedCap = Infinity;
+  if (neighbors.length === 0) return { latBuffer, speedCap };
+
+  const myHalfW = effClearanceWidth(v) * 0.5;
+  const myHalfL = v.length * 0.5;
+
+  for (let i = 0; i < neighbors.length; i++) {
+    const other = neighbors[i];
+    if (other.id === v.id || other.vClass !== 'heavy') continue;
+    if (!buildTrailerOBB(other, _obbTrailer)) continue;
+
+    const steerMag = Math.abs(other.steerAngle ?? 0);
+    const cosO = Math.cos(other.heading);
+    const sinO = Math.sin(other.heading);
+    const articAngle = Math.abs(
+      Math.atan2(
+        sinO * _obbTrailer.cosH - cosO * _obbTrailer.sinH,
+        cosO * _obbTrailer.cosH + sinO * _obbTrailer.sinH
+      )
+    );
+    const inTurnArc =
+      other.turn !== 'straight' &&
+      other.distanceAlongPath > other.stopLineDist - 4.0 &&
+      !other.hasExitedIntersection;
+
+    if (steerMag <= 0.08 && articAngle <= 0.07 && !inTurnArc) continue;
+
+    const rdx = v.x - _obbTrailer.x;
+    const rdy = v.y - _obbTrailer.y;
+    const maxDist = _obbTrailer.halfL + myHalfL + 5.5;
+    if (rdx * rdx + rdy * rdy > maxDist * maxDist) continue;
+
+    const fwdT = rdx * _obbTrailer.cosH + rdy * _obbTrailer.sinH;
+    if (fwdT > _obbTrailer.halfL + myHalfL + 1.5 || fwdT < -(_obbTrailer.halfL + myHalfL + 3.2)) {
+      continue;
+    }
+
+    const latT = Math.abs(-rdx * _obbTrailer.sinH + rdy * _obbTrailer.cosH);
+    const baseSide = _obbTrailer.halfW + myHalfW;
+    if (latT >= baseSide + 2.8) continue;
+
+    const turnIntensity = Math.min(1, Math.max(steerMag / 0.28, articAngle / 0.45, inTurnArc ? 0.45 : 0));
+    const proxFactor = Math.max(0, Math.min(1, 1 - Math.max(0, latT - baseSide) / 2.8));
+    const hazard = turnIntensity * (0.45 + 0.55 * proxFactor);
+
+    const candLatBuf = Math.min(1.35, 0.35 + hazard * 0.95);
+    const candSpeedCap = Math.max(2.6, 8.5 - hazard * 5.2);
+    if (candLatBuf > latBuffer) latBuffer = candLatBuf;
+    if (candSpeedCap < speedCap) speedCap = candSpeedCap;
+  }
+
+  return { latBuffer, speedCap };
 }

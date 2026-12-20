@@ -1,4 +1,4 @@
-import { GameplayMetrics, LosGrade, SimConfig } from './types';
+import { GameplayMetrics, LosGrade, RankGrade, SimConfig } from './types';
 
 export interface ScenarioChallenge {
   id: string;
@@ -137,6 +137,39 @@ export interface GameplayMetricsInput {
   simTime: number;
   activeChallenge?: ScenarioChallenge | null;
   challengeElapsed?: number;
+  comboCount?: number;
+  comboMultiplier?: number;
+  maxCombo?: number;
+  scoreTotal?: number;
+  activeEventLabel?: string;
+  activeEventRemaining?: number;
+  interventionCooldownSec?: number;
+}
+
+function computeRankAndStars(
+  overallScore: number,
+  incidentCount: number,
+  comboMultiplier: number
+): { rank: RankGrade; stars: 0 | 1 | 2 | 3 } {
+  // Small combo recognition kept strictly below tier boundaries when multiplier is 1x
+  const effectiveScore =
+    comboMultiplier > 1 ? Math.min(100, overallScore + Math.min(2, (comboMultiplier - 1) * 1.0)) : overallScore;
+  if (effectiveScore >= 88 && incidentCount === 0) {
+    return { rank: 'S', stars: 3 };
+  }
+  if (effectiveScore >= 78) {
+    return { rank: 'A', stars: 3 };
+  }
+  if (effectiveScore >= 66) {
+    return { rank: 'B', stars: 2 };
+  }
+  if (effectiveScore >= 52) {
+    return { rank: 'C', stars: 1 };
+  }
+  if (effectiveScore >= 38) {
+    return { rank: 'D', stars: 0 };
+  }
+  return { rank: 'F', stars: 0 };
 }
 
 const IDLE_FUEL_LITERS_PER_VEH_SEC = 0.00028;
@@ -203,6 +236,24 @@ export function computeGameplayMetrics(params: GameplayMetricsInput): GameplayMe
   // Weighted composite score
   const overallScore = Math.round(clamp(efficiencyScore * 0.4 + safetyScore * 0.35 + ecoScore * 0.25, 0, 100));
 
+  const comboCount =
+    params.comboCount !== undefined && Number.isFinite(params.comboCount)
+      ? Math.max(0, Math.floor(params.comboCount))
+      : 0;
+  const comboMultiplier =
+    params.comboMultiplier !== undefined && Number.isFinite(params.comboMultiplier)
+      ? Math.max(1, params.comboMultiplier)
+      : 1;
+  const maxCombo =
+    params.maxCombo !== undefined && Number.isFinite(params.maxCombo)
+      ? Math.max(comboCount, Math.floor(params.maxCombo))
+      : comboCount;
+  const scoreTotal =
+    params.scoreTotal !== undefined && Number.isFinite(params.scoreTotal)
+      ? Math.max(0, Math.round(params.scoreTotal))
+      : 0;
+  const { rank, stars } = computeRankAndStars(overallScore, incidentCount, comboMultiplier);
+
   const result: GameplayMetrics = {
     losGrade,
     safetyScore,
@@ -212,6 +263,21 @@ export function computeGameplayMetrics(params: GameplayMetricsInput): GameplayMe
     fuelLitersEst,
     co2KgEst,
     stopGoEvents,
+    comboCount,
+    comboMultiplier,
+    maxCombo,
+    scoreTotal,
+    stars,
+    rank,
+    activeEventLabel: params.activeEventLabel,
+    activeEventRemaining:
+      params.activeEventRemaining !== undefined && Number.isFinite(params.activeEventRemaining)
+        ? Math.max(0, params.activeEventRemaining)
+        : undefined,
+    interventionCooldownSec:
+      params.interventionCooldownSec !== undefined && Number.isFinite(params.interventionCooldownSec)
+        ? Math.max(0, params.interventionCooldownSec)
+        : undefined,
   };
 
   if (params.activeChallenge) {

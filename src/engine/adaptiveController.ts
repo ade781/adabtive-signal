@@ -1,11 +1,82 @@
 import { SimVehicle } from './behaviors';
 import { getArmGreenDuration, QUEUE_SPEED_THRESHOLD } from './constants';
 import { CompiledTopology, MovementKind, SignalPhaseDef } from './topologyTypes';
-import { ArmId, SimConfig, VehicleClass } from './types';
+import { ArmId, DetectorLoopState, SimConfig, VehicleClass } from './types';
 
 const ALL_ARMS: readonly ArmId[] = ['north', 'east', 'south', 'west'];
-const APPROACH_WINDOW_M = 35;
-const GAP_OUT_WINDOW_M = APPROACH_WINDOW_M;
+const DEFAULT_APPROACH_WINDOW_M = 48;
+const MAX_APPROACH_WINDOW_M = 110;
+const MIN_DYNAMIC_WINDOW_M = 45;
+const DETECTOR_NEAR_MAX_M = 8;
+const DETECTOR_FAR_MIN_M = 25;
+const DETECTOR_FAR_MAX_M = 40;
+
+/**
+ * Computes a dynamic upstream detection window (meters) sized to arm length and lane count,
+ * capped at 110m and defaulting to 48m when topology is unavailable.
+ */
+export function getDynamicApproachWindow(
+  config?: SimConfig,
+  topology?: CompiledTopology,
+  armId?: string
+): number {
+  if (!topology) return DEFAULT_APPROACH_WINDOW_M;
+  const arm = armId ? topology.armsById[armId] : undefined;
+  const armLen = arm ? arm.def.length : (config?.roadLength ?? MAX_APPROACH_WINDOW_M);
+  const lanes = Math.max(1, arm ? arm.def.inLanes : (config?.lanesPerDirection ?? 2));
+  return Math.min(MAX_APPROACH_WINDOW_M, Math.min(armLen, Math.max(MIN_DYNAMIC_WINDOW_M, lanes * 22)));
+}
+
+/**
+ * Samples virtual inductive detector loops for every arm in the topology.
+ */
+export function sampleDetectorLoops(
+  vehicles: readonly SimVehicle[],
+  topology: CompiledTopology
+): Record<string, DetectorLoopState> {
+  const result: Record<string, DetectorLoopState> = Object.create(null);
+  const armOrder = topology.armOrder;
+  const occAccum: Record<string, number> = Object.create(null);
+
+  for (let i = 0; i < armOrder.length; i++) {
+    const armId = armOrder[i];
+    result[armId] = { near: false, far: false, occupancy: 0 };
+    occAccum[armId] = 0;
+  }
+
+  for (let i = 0; i < vehicles.length; i++) {
+    const v = vehicles[i];
+    if (v.isSlipLane) continue;
+    const state = result[v.originArm];
+    if (!state) continue;
+    if (v.distanceAlongPath >= v.stopLineDist) continue;
+
+    const distToStop = v.stopLineDist - v.distanceAlongPath;
+    if (distToStop >= 0 && distToStop <= DETECTOR_NEAR_MAX_M) {
+      state.near = true;
+    }
+    if (distToStop >= DETECTOR_FAR_MIN_M && distToStop <= DETECTOR_FAR_MAX_M) {
+      state.far = true;
+    }
+
+    const halfLen = v.length * 0.5;
+    const frontDist = Math.max(0, v.stopLineDist - (v.distanceAlongPath + halfLen));
+    const rearDist = Math.min(DETECTOR_FAR_MAX_M, v.stopLineDist - (v.distanceAlongPath - halfLen));
+    if (rearDist > frontDist) {
+      occAccum[v.originArm] += rearDist - frontDist;
+    }
+  }
+
+  for (let i = 0; i < armOrder.length; i++) {
+    const armId = armOrder[i];
+    const inLanes = Math.max(1, topology.armsById[armId]?.def.inLanes ?? 1);
+    const capacityMeters = DETECTOR_FAR_MAX_M * inLanes;
+    const occ = occAccum[armId] / capacityMeters;
+    result[armId].occupancy = occ >= 1 ? 1 : occ <= 0 ? 0 : occ;
+  }
+
+  return result;
+}
 
 // Indonesian PKJI 2023 / MKJI 1997 Passenger Car Unit (EMP/SMP) equivalents
 const EMP_WEIGHT: Record<VehicleClass, number> = {
@@ -21,7 +92,12 @@ interface ArmMetrics {
   maxWait: number;
 }
 
-function measureArm(vehicles: readonly SimVehicle[], arm: string, allowedMovements?: Set<MovementKind>): ArmMetrics {
+function measureArm(
+  vehicles: readonly SimVehicle[],
+  arm: string,
+  allowedMovements?: Set<MovementKind>,
+  approachWindowM: number = DEFAULT_APPROACH_WINDOW_M
+): ArmMetrics {
   let queued = 0;
   let approaching = 0;
   let nearStopLine = 0;
@@ -37,11 +113,11 @@ function measureArm(vehicles: readonly SimVehicle[], arm: string, allowedMovemen
     if (v.speed < QUEUE_SPEED_THRESHOLD) {
       queued += emp;
       if (v.waitingTime > maxWait) maxWait = v.waitingTime;
-    } else if (distToStop <= APPROACH_WINDOW_M) {
+    } else if (distToStop <= approachWindowM) {
       approaching += emp;
     }
 
-    if (distToStop <= GAP_OUT_WINDOW_M) {
+    if (distToStop <= approachWindowM) {
       nearStopLine += emp;
     }
   }
@@ -49,12 +125,13 @@ function measureArm(vehicles: readonly SimVehicle[], arm: string, allowedMovemen
   return { queued, approaching, nearStopLine, maxWait };
 }
 
-function measureAllArms(vehicles: readonly SimVehicle[]): Record<ArmId, ArmMetrics> {
+function measureAllArms(vehicles: readonly SimVehicle[], config?: SimConfig): Record<ArmId, ArmMetrics> {
+  const win = getDynamicApproachWindow(config);
   return {
-    north: measureArm(vehicles, 'north'),
-    east: measureArm(vehicles, 'east'),
-    south: measureArm(vehicles, 'south'),
-    west: measureArm(vehicles, 'west'),
+    north: measureArm(vehicles, 'north', undefined, win),
+    east: measureArm(vehicles, 'east', undefined, win),
+    south: measureArm(vehicles, 'south', undefined, win),
+    west: measureArm(vehicles, 'west', undefined, win),
   };
 }
 
@@ -135,7 +212,7 @@ export function computeAdaptiveGreenTarget(
   activeArm: ArmId,
   config: SimConfig
 ): number {
-  return computeAdaptiveGreenTargetFromMetrics(measureAllArms(vehicles), activeArm, config);
+  return computeAdaptiveGreenTargetFromMetrics(measureAllArms(vehicles, config), activeArm, config);
 }
 
 /**
@@ -152,7 +229,7 @@ export function shouldExtendGreenPhase(
   if (phaseElapsed >= maxGreen) return false;
 
   const starvationWait = getStarvationWait(config);
-  const armMetrics = measureAllArms(vehicles);
+  const armMetrics = measureAllArms(vehicles, config);
   const active = armMetrics[activeArm];
   let hasWaitingRedArm = false;
   let maxRedWait = 0;
@@ -192,6 +269,7 @@ export function pickNextArmAdaptive(
   if (len === 0) return 0;
 
   const starvationWait = getStarvationWait(config);
+  const approachWindowM = getDynamicApproachWindow(config);
   const fallbackIndex = (currentArmIndex + 1) % len;
   let starvedIndex = -1;
   let maxStarvedWait = -1;
@@ -201,7 +279,7 @@ export function pickNextArmAdaptive(
   for (let offset = 1; offset < len; offset++) {
     const idx = (currentArmIndex + offset) % len;
     const arm = armOrder[idx];
-    const metrics = measureArm(vehicles, arm);
+    const metrics = measureArm(vehicles, arm, undefined, approachWindowM);
 
     if (metrics.maxWait >= starvationWait && metrics.maxWait > maxStarvedWait) {
       maxStarvedWait = metrics.maxWait;
@@ -221,7 +299,11 @@ export function pickNextArmAdaptive(
 
 // --- Phase-Aware Adaptive Controller (Supports 2/3/4/5-Phase, Protected Right-Turn, & N-Arm Topologies) ---
 
-function measurePhase(vehicles: readonly SimVehicle[], phase: SignalPhaseDef): ArmMetrics {
+function measurePhase(
+  vehicles: readonly SimVehicle[],
+  phase: SignalPhaseDef,
+  topology?: CompiledTopology
+): ArmMetrics {
   const movementsByArm = new Map<string, Set<MovementKind>>();
   for (const perm of phase.permissions) {
     let set = movementsByArm.get(perm.armId);
@@ -238,7 +320,8 @@ function measurePhase(vehicles: readonly SimVehicle[], phase: SignalPhaseDef): A
   let maxWait = 0;
 
   for (const [armId, moveSet] of movementsByArm.entries()) {
-    const m = measureArm(vehicles, armId, moveSet);
+    const approachWindowM = getDynamicApproachWindow(undefined, topology, armId);
+    const m = measureArm(vehicles, armId, moveSet, approachWindowM);
     queued += m.queued;
     approaching += m.approaching;
     nearStopLine += m.nearStopLine;
@@ -269,7 +352,7 @@ export function shouldExtendPhaseAdaptive(
   if (phaseElapsed >= maxGreen) return false;
 
   const starvationWait = getPhaseStarvationWait(phases);
-  const active = measurePhase(vehicles, activePhase);
+  const active = measurePhase(vehicles, activePhase, topology);
 
   let totalRedDemand = 0;
   let maxRedDemand = 0;
@@ -278,7 +361,7 @@ export function shouldExtendPhaseAdaptive(
 
   for (let i = 0; i < phases.length; i++) {
     if (i === activePhaseIndex) continue;
-    const m = measurePhase(vehicles, phases[i]);
+    const m = measurePhase(vehicles, phases[i], topology);
     if (m.maxWait > maxRedWait) maxRedWait = m.maxWait;
     if (m.queued > 0) hasWaitingRed = true;
     const redScore = scoreMetrics(m);
@@ -321,7 +404,8 @@ export function shouldExtendPhaseAdaptive(
 export function pickNextPhaseAdaptive(
   vehicles: readonly SimVehicle[],
   phases: readonly SignalPhaseDef[],
-  currentPhaseIndex: number
+  currentPhaseIndex: number,
+  topology?: CompiledTopology
 ): number {
   const len = phases.length;
   if (len <= 1) return 0;
@@ -335,7 +419,7 @@ export function pickNextPhaseAdaptive(
 
   for (let offset = 1; offset < len; offset++) {
     const idx = (currentPhaseIndex + offset) % len;
-    const metrics = measurePhase(vehicles, phases[idx]);
+    const metrics = measurePhase(vehicles, phases[idx], topology);
     if (metrics.maxWait >= starvationWait && metrics.maxWait > maxStarvedWait) {
       maxStarvedWait = metrics.maxWait;
       starvedIndex = idx;

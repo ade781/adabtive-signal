@@ -1,9 +1,19 @@
 import { effClearanceWidth, SimVehicle } from './behaviors';
+import {
+  buildTrailerOBB,
+  buildVehicleOBB,
+  OBB2D,
+  OBBManifold,
+  resolveOBBImpulse,
+  testOBBOverlapSAT,
+} from './obbCollision';
 import { SpatialHashGrid } from './spatialHash';
 import { IncidentEvent } from './types';
 
-const SCAN_RADIUS = 10.0; // meters
+const SCAN_RADIUS = 10.0; // meters (near-miss TTC sweep)
 const SCAN_RADIUS_SQ = SCAN_RADIUS * SCAN_RADIUS;
+const TRAILER_SCAN_RADIUS = 16.0; // meters (covers articulated heavy trailer tails)
+const TRAILER_SCAN_RADIUS_SQ = TRAILER_SCAN_RADIUS * TRAILER_SCAN_RADIUS;
 const NEAR_MISS_TTC_THRESHOLD = 1.1; // seconds
 const NEAR_MISS_PAIR_COOLDOWN = 3.5; // seconds per vehicle pair
 const MAX_ACTIVE_INCIDENTS = 2;
@@ -12,6 +22,14 @@ const INCIDENT_MAX_DURATION = 14.0; // seconds
 const FENDER_BENDER_MIN_REL_SPEED = 3.2; // m/s (avoid false-positive low-speed shunts)
 const BREAKDOWN_COOLDOWN_SEC = 25.0;
 const INCIDENT_LOOKAHEAD_DIST = 24.0; // meters
+const POST_IMPACT_SLIDE_DECEL = 5.5; // m/s^2 locked-wheel slide friction
+const IMPACT_RESTITUTION = 0.22;
+const MIN_SAT_PENETRATION_HIT = 0.04; // meters (ignore hairline float touches)
+
+const _incObbA: OBB2D = { x: 0, y: 0, halfL: 0, halfW: 0, cosH: 1, sinH: 0 };
+const _incObbB: OBB2D = { x: 0, y: 0, halfL: 0, halfW: 0, cosH: 1, sinH: 0 };
+const _incObbTrailer: OBB2D = { x: 0, y: 0, halfL: 0, halfW: 0, cosH: 1, sinH: 0 };
+const _incManifold: OBBManifold = { nx: 0, ny: 0, penetration: 0, contactX: 0, contactY: 0 };
 
 export interface IncidentVehicleQuery {
   x: number;
@@ -49,6 +67,12 @@ export class IncidentSystem {
   private clockSec = 0;
   private nextPruneSec = 10.0;
   private breakdownCooldown = 14.0;
+  private fallbackRngState = 0x12345678;
+
+  private nextFallbackRng(): number {
+    this.fallbackRngState = (Math.imul(this.fallbackRngState, 1664525) + 1013904223) >>> 0;
+    return this.fallbackRngState / 4294967296;
+  }
 
   private stepResult: IncidentStepResult = {
     nearMissesThisTick: 0,
@@ -84,6 +108,7 @@ export class IncidentSystem {
     this.clockSec = 0;
     this.nextPruneSec = 10.0;
     this.breakdownCooldown = 14.0;
+    this.fallbackRngState = 0x12345678;
   }
 
   public clearIncidents(): void {
@@ -142,7 +167,13 @@ export class IncidentSystem {
     discipline: number,
     enabled: boolean,
     queryBuf: SimVehicle[],
-    onCollision?: (a: SimVehicle, b: SimVehicle, incident: IncidentEvent) => void
+    onCollision?: (
+      a: SimVehicle,
+      b: SimVehicle,
+      incident: IncidentEvent,
+      contact: { x: number; y: number; impactSpeed: number }
+    ) => void,
+    rng?: () => number
   ): IncidentStepResult {
     this.minTtcByVehicle.clear();
     this.stepResult.nearMissesThisTick = 0;
@@ -170,16 +201,68 @@ export class IncidentSystem {
     }
     this.incidents.length = writeIdx;
 
-    // Hold incident-involved vehicles stationary; clear flag once incident resolves
+    // Slide & decelerate recently impacted vehicles naturally; hold stationary once settled
     for (let i = 0; i < vehicles.length; i++) {
       const v = vehicles[i];
       const incId = v.inIncidentId;
       if (incId === undefined) continue;
       if (this.activeIncidentIds.has(incId)) {
-        v.speed = 0;
-        v.lateralVelocity = 0;
+        const impTimer = v.impactTimer ?? 0;
+        if (impTimer > 0 && v.speed >= 0.15) {
+          const nextTimer = Math.max(0, impTimer - dt);
+          v.impactTimer = nextTimer;
+
+          const nextSpeed = Math.max(0, v.speed - POST_IMPACT_SLIDE_DECEL * dt);
+          const speedScale = v.speed > 1e-4 ? nextSpeed / v.speed : 0;
+
+          if (v.vx !== undefined && v.vy !== undefined) {
+            v.vx *= speedScale;
+            v.vy *= speedScale;
+            v.x += v.vx * dt;
+            v.y += v.vy * dt;
+          } else {
+            v.x += Math.cos(v.heading) * nextSpeed * dt;
+            v.y += Math.sin(v.heading) * nextSpeed * dt;
+          }
+
+          v.speed = nextSpeed;
+          v.lateralVelocity *= Math.max(0, 1 - 6.0 * dt);
+
+          const spin = v.impactSpin ?? 0;
+          if (Math.abs(spin) > 1e-3) {
+            v.heading += spin * dt;
+            if (v.heading > Math.PI) v.heading -= Math.PI * 2;
+            else if (v.heading < -Math.PI) v.heading += Math.PI * 2;
+            v.angularVel = spin;
+            const nextSpin = spin * Math.max(0, 1 - 4.5 * dt);
+            v.impactSpin = Math.abs(nextSpin) < 0.02 ? 0 : nextSpin;
+          } else {
+            v.angularVel = 0;
+          }
+
+          if (nextTimer <= 0 || nextSpeed < 0.15) {
+            v.speed = 0;
+            v.lateralVelocity = 0;
+            v.impactTimer = 0;
+            v.impactSpin = 0;
+            v.angularVel = 0;
+            if (v.vx !== undefined) v.vx = 0;
+            if (v.vy !== undefined) v.vy = 0;
+          }
+        } else {
+          v.speed = 0;
+          v.lateralVelocity = 0;
+          v.impactTimer = 0;
+          v.impactSpin = 0;
+          v.angularVel = 0;
+          if (v.vx !== undefined) v.vx = 0;
+          if (v.vy !== undefined) v.vy = 0;
+        }
       } else {
         v.inIncidentId = undefined;
+        v.impactTimer = 0;
+        v.impactSpin = 0;
+        v.angularVel = 0;
       }
     }
 
@@ -193,7 +276,7 @@ export class IncidentSystem {
       }
     }
 
-    // 2. Pairwise swept TTC near-miss & genuine conflict fender-bender scan
+    // 2. Pairwise swept TTC near-miss & 2D OBB/SAT collision scan (including active trailers)
     let nearMissesThisTick = 0;
     for (let i = 0; i < vehicles.length; i++) {
       const a = vehicles[i];
@@ -201,13 +284,14 @@ export class IncidentSystem {
 
       const cosA = Math.cos(a.heading);
       const sinA = Math.sin(a.heading);
-      const vax = cosA * a.speed;
-      const vay = sinA * a.speed;
+      const vax = a.vx !== undefined ? a.vx : cosA * a.speed;
+      const vay = a.vy !== undefined ? a.vy : sinA * a.speed;
       const effWA = effClearanceWidth(a);
-      const halfLA = a.length * 0.5;
       const halfWA = effWA * 0.5;
+      buildVehicleOBB(a, _incObbA);
+      const hasTrailerA = a.vClass === 'heavy' && buildTrailerOBB(a, _incObbTrailer);
 
-      const neighbors = spatialHash.queryRadius(a.x, a.y, SCAN_RADIUS, queryBuf);
+      const neighbors = spatialHash.queryRadius(a.x, a.y, TRAILER_SCAN_RADIUS, queryBuf);
       for (let j = 0; j < neighbors.length; j++) {
         const b = neighbors[j];
         if (b.id <= a.id) continue;
@@ -216,92 +300,149 @@ export class IncidentSystem {
         const rx = b.x - a.x;
         const ry = b.y - a.y;
         const dist2 = rx * rx + ry * ry;
-        if (dist2 > SCAN_RADIUS_SQ || dist2 < 1e-6) continue;
-
-        const dist = Math.sqrt(dist2);
-        const ux = rx / dist;
-        const uy = ry / dist;
+        if (dist2 > TRAILER_SCAN_RADIUS_SQ || dist2 < 1e-6) continue;
 
         const cosB = Math.cos(b.heading);
         const sinB = Math.sin(b.heading);
-        const vbx = cosB * b.speed;
-        const vby = sinB * b.speed;
+        const vbx = b.vx !== undefined ? b.vx : cosB * b.speed;
+        const vby = b.vy !== undefined ? b.vy : sinB * b.speed;
         const effWB = effClearanceWidth(b);
-        const halfLB = b.length * 0.5;
         const halfWB = effWB * 0.5;
 
         const rvx = vbx - vax;
         const rvy = vby - vay;
         const rv2 = rvx * rvx + rvy * rvy;
         const relSpeed = Math.sqrt(rv2);
-
-        // Directional half-extents projected onto center-to-center axis u
-        const extA =
-          Math.abs(cosA * ux + sinA * uy) * halfLA +
-          Math.abs(-sinA * ux + cosA * uy) * halfWA;
-        const extB =
-          Math.abs(cosB * ux + sinB * uy) * halfLB +
-          Math.abs(-sinB * ux + cosB * uy) * halfWB;
-        const dirMinRadius = extA + extB;
-
         const headingDot = cosA * cosB + sinA * sinB;
-        const closingDot = -(rx * rvx + ry * rvy);
 
-        // Swept closest-approach TTC
-        if (closingDot > 0.05 && rv2 > 0.01) {
-          const tStar = closingDot / rv2;
-          if (tStar > 0 && tStar <= 4.0) {
-            const cpx = rx + rvx * tStar;
-            const cpy = ry + rvy * tStar;
-            const cpaDist = Math.hypot(cpx, cpy);
-            const hitRadius = halfWA + halfWB + 0.18;
+        // Swept closest-approach TTC (kept strictly within SCAN_RADIUS = 10m)
+        if (dist2 <= SCAN_RADIUS_SQ) {
+          const closingDot = -(rx * rvx + ry * rvy);
+          if (closingDot > 0.05 && rv2 > 0.01) {
+            const tStar = closingDot / rv2;
+            if (tStar > 0 && tStar <= 4.0) {
+              const cpx = rx + rvx * tStar;
+              const cpy = ry + rvy * tStar;
+              const cpaDist = Math.hypot(cpx, cpy);
+              const hitRadius = halfWA + halfWB + 0.18;
 
-            if (cpaDist <= hitRadius + 0.65) {
-              const prevA = this.minTtcByVehicle.get(a.id);
-              if (prevA === undefined || tStar < prevA) {
-                this.minTtcByVehicle.set(a.id, tStar);
-              }
-              const prevB = this.minTtcByVehicle.get(b.id);
-              if (prevB === undefined || tStar < prevB) {
-                this.minTtcByVehicle.set(b.id, tStar);
-              }
+              if (cpaDist <= hitRadius + 0.65) {
+                const prevA = this.minTtcByVehicle.get(a.id);
+                if (prevA === undefined || tStar < prevA) {
+                  this.minTtcByVehicle.set(a.id, tStar);
+                }
+                const prevB = this.minTtcByVehicle.get(b.id);
+                if (prevB === undefined || tStar < prevB) {
+                  this.minTtcByVehicle.set(b.id, tStar);
+                }
 
-              // Meaningful aggressive near-miss (avoid steady parallel car-following spam)
-              const aggressiveConverge = headingDot < 0.78 || relSpeed > 2.2;
-              if (
-                aggressiveConverge &&
-                tStar < NEAR_MISS_TTC_THRESHOLD &&
-                cpaDist <= hitRadius
-              ) {
-                const pairKey = a.id * 1048576 + b.id;
-                const exp = this.pairCooldownExpiry.get(pairKey);
-                if (exp === undefined || exp <= this.clockSec) {
-                  this.pairCooldownExpiry.set(pairKey, this.clockSec + NEAR_MISS_PAIR_COOLDOWN);
-                  this.nearMissCount++;
-                  nearMissesThisTick++;
+                // Meaningful aggressive near-miss (avoid steady parallel car-following spam)
+                const aggressiveConverge = headingDot < 0.78 || relSpeed > 2.2;
+                if (
+                  aggressiveConverge &&
+                  tStar < NEAR_MISS_TTC_THRESHOLD &&
+                  cpaDist <= hitRadius
+                ) {
+                  const pairKey = a.id * 1048576 + b.id;
+                  const exp = this.pairCooldownExpiry.get(pairKey);
+                  if (exp === undefined || exp <= this.clockSec) {
+                    this.pairCooldownExpiry.set(pairKey, this.clockSec + NEAR_MISS_PAIR_COOLDOWN);
+                    this.nearMissCount++;
+                    nearMissesThisTick++;
+                  }
                 }
               }
             }
           }
         }
 
-        // Genuine high-speed conflict fender-bender check
+        // Genuine high-speed 2D OBB/SAT collision check (vehicle-vehicle and trailer overlaps)
         if (this.incidents.length < MAX_ACTIVE_INCIDENTS) {
           const isGenuineConflict =
             headingDot < 0.65 ||
             Boolean(a.willRunRed) ||
             Boolean(b.willRunRed) ||
             (a.originArm !== b.originArm && headingDot < 0.85);
-          const sideGapLimit = (halfWA + halfWB) * 1.15 + 0.55;
-          const deepOverlap = dist < dirMinRadius * 0.72 && dist < sideGapLimit;
-          if (deepOverlap && relSpeed > FENDER_BENDER_MIN_REL_SPEED && isGenuineConflict) {
+
+          buildVehicleOBB(b, _incObbB);
+          let collided = false;
+          let hitRelSpeed = relSpeed;
+
+          // A. Direct vehicle-vs-vehicle OBB overlap
+          if (
+            isGenuineConflict &&
+            relSpeed > FENDER_BENDER_MIN_REL_SPEED &&
+            testOBBOverlapSAT(_incObbA, _incObbB, _incManifold) &&
+            _incManifold.penetration > MIN_SAT_PENETRATION_HIT
+          ) {
+            collided = true;
+          }
+
+          // B. Intruding vehicle `b` slamming into `a`'s active trailer
+          if (!collided && hasTrailerA) {
+            const tVx = a.trailerVx !== undefined ? a.trailerVx : vax;
+            const tVy = a.trailerVy !== undefined ? a.trailerVy : vay;
+            const tRelSpeed = Math.hypot(vbx - tVx, vby - tVy);
+            const tDot = _incObbTrailer.cosH * cosB + _incObbTrailer.sinH * sinB;
+            const trailerConflict =
+              isGenuineConflict ||
+              Math.abs(tDot) < 0.85 ||
+              tRelSpeed > FENDER_BENDER_MIN_REL_SPEED + 1.0;
+            if (
+              trailerConflict &&
+              tRelSpeed > FENDER_BENDER_MIN_REL_SPEED &&
+              testOBBOverlapSAT(_incObbTrailer, _incObbB, _incManifold) &&
+              _incManifold.penetration > MIN_SAT_PENETRATION_HIT
+            ) {
+              collided = true;
+              hitRelSpeed = tRelSpeed;
+            }
+          }
+
+          // C. Intruding vehicle `a` slamming into `b`'s active trailer
+          if (!collided && b.vClass === 'heavy' && buildTrailerOBB(b, _incObbTrailer)) {
+            const tVx = b.trailerVx !== undefined ? b.trailerVx : vbx;
+            const tVy = b.trailerVy !== undefined ? b.trailerVy : vby;
+            const tRelSpeed = Math.hypot(vax - tVx, vay - tVy);
+            const tDot = _incObbTrailer.cosH * cosA + _incObbTrailer.sinH * sinA;
+            const trailerConflict =
+              isGenuineConflict ||
+              Math.abs(tDot) < 0.85 ||
+              tRelSpeed > FENDER_BENDER_MIN_REL_SPEED + 1.0;
+            if (
+              trailerConflict &&
+              tRelSpeed > FENDER_BENDER_MIN_REL_SPEED &&
+              testOBBOverlapSAT(_incObbA, _incObbTrailer, _incManifold) &&
+              _incManifold.penetration > MIN_SAT_PENETRATION_HIT
+            ) {
+              collided = true;
+              hitRelSpeed = tRelSpeed;
+            }
+          }
+
+          if (collided) {
+            const contactX = _incManifold.contactX;
+            const contactY = _incManifold.contactY;
+            const nx = _incManifold.nx;
+            const ny = _incManifold.ny;
+
+            const impulse = resolveOBBImpulse(a, b, _incManifold, IMPACT_RESTITUTION);
+            const impactSpeed = impulse.impactSpeed > 0 ? impulse.impactSpeed : hitRelSpeed;
+
+            if (a.vx !== undefined && a.vy !== undefined && Number.isFinite(a.vx) && Number.isFinite(a.vy)) {
+              a.speed = Math.hypot(a.vx, a.vy);
+            }
+            if (b.vx !== undefined && b.vy !== undefined && Number.isFinite(b.vx) && Number.isFinite(b.vy)) {
+              b.speed = Math.hypot(b.vx, b.vy);
+            }
+
             const dur =
               INCIDENT_MIN_DURATION +
               (((a.id * 37 + b.id * 17) & 255) / 255) * (INCIDENT_MAX_DURATION - INCIDENT_MIN_DURATION);
             const inc: IncidentEvent = {
               id: this.nextId++,
-              x: (a.x + b.x) * 0.5,
-              y: (a.y + b.y) * 0.5,
+              x: contactX,
+              y: contactY,
               heading: Math.atan2(sinA + sinB, cosA + cosB),
               armId: a.originArm,
               vehicleIds: [a.id, b.id],
@@ -313,13 +454,32 @@ export class IncidentSystem {
             this.incidents.push(inc);
             this.activeIncidentIds.add(inc.id);
             this.incidentCount++;
+
+            const rollA = rng ? rng() : this.nextFallbackRng();
+            const rollB = rng ? rng() : this.nextFallbackRng();
             a.inIncidentId = inc.id;
             b.inIncidentId = inc.id;
-            a.speed = 0;
-            b.speed = 0;
-            a.lateralVelocity = 0;
-            b.lateralVelocity = 0;
-            if (onCollision) onCollision(a, b, inc);
+            a.impactTimer = 0.9 + rollA * 0.6;
+            b.impactTimer = 0.9 + rollB * 0.6;
+            a.damage = Math.min(1, (a.damage ?? 0) + impactSpeed / 12);
+            b.damage = Math.min(1, (b.damage ?? 0) + impactSpeed / 12);
+
+            const torqueSign =
+              Math.sign((contactX - a.x) * ny - (contactY - a.y) * nx) ||
+              (a.id % 2 === 0 ? 1 : -1);
+            const fallbackSpin = Math.min(2.8, 0.35 + impactSpeed * 0.22);
+            a.impactSpin =
+              a.angularVel !== undefined && Math.abs(a.angularVel) > 0.05
+                ? a.angularVel
+                : torqueSign * fallbackSpin;
+            b.impactSpin =
+              b.angularVel !== undefined && Math.abs(b.angularVel) > 0.05
+                ? b.angularVel
+                : -torqueSign * fallbackSpin;
+
+            if (onCollision) {
+              onCollision(a, b, inc, { x: contactX, y: contactY, impactSpeed });
+            }
             break; // `a` is now in an incident
           }
         }
@@ -331,8 +491,8 @@ export class IncidentSystem {
       this.breakdownCooldown -= dt;
       if (this.breakdownCooldown <= 0 && vehicles.length > 0) {
         const prob = 0.004 * (0.7 - discipline) * dt;
-        const hash = ((Math.floor(this.clockSec * 1000) * 2654435761) >>> 0) / 4294967296;
-        if (hash < prob) {
+        const roll = rng ? rng() : this.nextFallbackRng();
+        if (roll < prob) {
           for (let i = 0; i < vehicles.length; i++) {
             const v = vehicles[i];
             if (
@@ -362,6 +522,10 @@ export class IncidentSystem {
             v.inIncidentId = inc.id;
             v.speed = 0;
             v.lateralVelocity = 0;
+            v.impactTimer = 0;
+            v.impactSpin = 0;
+            if (v.vx !== undefined) v.vx = 0;
+            if (v.vy !== undefined) v.vy = 0;
             this.breakdownCooldown = BREAKDOWN_COOLDOWN_SEC;
             break;
           }

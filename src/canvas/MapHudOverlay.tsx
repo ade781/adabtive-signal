@@ -116,6 +116,10 @@ export interface MapHudOverlayProps {
   onSelectArchetype?: (arch: DriverArchetype | null) => void;
   selectedVehicleId: number | null;
   onSelectVehicle?: (id: number | null) => void;
+  followVehicleId?: number | null;
+  onToggleFollowVehicle?: (id: number | null) => void;
+  playerVehicleId?: number | null;
+  onTogglePlayerDrive?: (id: number | null) => void;
   showResetView?: boolean;
   resetViewLabel?: string;
   onResetView?: () => void;
@@ -131,6 +135,10 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
   onSelectArchetype,
   selectedVehicleId,
   onSelectVehicle,
+  followVehicleId = null,
+  onToggleFollowVehicle,
+  playerVehicleId = null,
+  onTogglePlayerDrive,
   showResetView = false,
   resetViewLabel,
   onResetView,
@@ -151,6 +159,7 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
   const emergencyActive = Boolean(liveSnap.stats.emergencyPreemption?.active);
   const activeIncidentCount = liveSnap.stats.activeIncidentCount ?? 0;
   const activePedestrianCount = liveSnap.stats.activePedestrianCount ?? 0;
+  const activeDirectorEvent = liveSnap.stats.activeDirectorEvent ?? null;
 
   const showHudPill = Boolean(
     config.scenarioName ||
@@ -260,6 +269,68 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
         </div>
       )}
 
+      {/* Ide #9: Top-Center Active Live Director Event Banner */}
+      {activeDirectorEvent && (
+        (() => {
+          const isSevere =
+            activeDirectorEvent.kind === 'emergency_convoy' ||
+            activeDirectorEvent.kind === 'truck_breakdown';
+          const pct = Math.max(
+            0,
+            Math.min(
+              100,
+              (activeDirectorEvent.remainingSec / Math.max(0.1, activeDirectorEvent.durationSec)) * 100
+            )
+          );
+          return (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 w-[260px] max-w-[calc(100%-240px)] rounded-lg border shadow-sm overflow-hidden ${
+                isSevere
+                  ? 'border-rose-300 bg-rose-50 text-rose-900'
+                  : 'border-amber-300 bg-amber-50 text-amber-900'
+              }`}
+            >
+              <div className="px-2.5 py-1.5 flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 animate-pulse ${
+                        isSevere ? 'bg-rose-600' : 'bg-amber-500'
+                      }`}
+                    />
+                    <span className="text-[10.5px] font-bold tracking-tight truncate">
+                      {activeDirectorEvent.label}
+                    </span>
+                  </div>
+                  <div
+                    className={`text-[9.5px] leading-snug truncate mt-0.5 ${
+                      isSevere ? 'text-rose-700' : 'text-amber-800'
+                    }`}
+                  >
+                    {activeDirectorEvent.desc}
+                  </div>
+                </div>
+                <span
+                  className={`shrink-0 font-mono text-[10px] font-bold tabular-nums px-1 py-0.5 rounded ${
+                    isSevere ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {Math.ceil(Math.max(0, activeDirectorEvent.remainingSec))}s
+                </span>
+              </div>
+              <div className={`h-1 w-full ${isSevere ? 'bg-rose-200/70' : 'bg-amber-200/70'}`}>
+                <div
+                  className={`h-full ${isSevere ? 'bg-rose-500' : 'bg-amber-500'}`}
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+            </div>
+          );
+        })()
+      )}
+
       {/* Top-Right Reset View Button */}
       {showResetView && onResetView && (
         <button
@@ -352,6 +423,170 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
                       {intent.label}
                     </span>
                   </div>
+
+                  {/* Ide #12: Follow Camera & Manual Drive Controls */}
+                  {(() => {
+                    const isFollowing = followVehicleId === inspectedVehicle.id;
+                    const isDriving =
+                      playerVehicleId === inspectedVehicle.id || Boolean(inspectedVehicle.isPlayerControlled);
+                    const isInIncident = inspectedVehicle.inIncidentId !== undefined;
+                    return (
+                      <div className="space-y-1">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            aria-pressed={isFollowing}
+                            onClick={() =>
+                              onToggleFollowVehicle?.(isFollowing ? null : inspectedVehicle.id)
+                            }
+                            className={`rounded-md border px-2 py-1 text-[10px] font-semibold transition-colors duration-100 ${
+                              isFollowing
+                                ? 'bg-sky-600 text-white border-sky-600'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {isFollowing ? 'Berhenti Ikuti' : 'Ikuti'}
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={isDriving}
+                            disabled={isInIncident && !isDriving}
+                            title={
+                              isInIncident && !isDriving
+                                ? 'Kendaraan sedang terlibat insiden'
+                                : 'Ambil alih kemudi manual dengan keyboard'
+                            }
+                            onClick={() =>
+                              onTogglePlayerDrive?.(isDriving ? null : inspectedVehicle.id)
+                            }
+                            className={`rounded-md border px-2 py-1 text-[10px] font-semibold transition-colors duration-100 disabled:opacity-50 disabled:cursor-not-allowed ${
+                              isDriving
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {isDriving ? 'Lepas Kemudi' : 'Kemudi WASD'}
+                          </button>
+                        </div>
+                        {isDriving && (
+                          <div className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-1 text-[9px] font-medium text-emerald-800 text-center leading-tight">
+                            W/S gas-rem · A/D belok · Spasi rem tangan · H klakson · Esc lepas
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Ide #12: Live Physics Telemetry Mini-Widget */}
+                  {(() => {
+                    const gLat = Number.isFinite(inspectedVehicle.gLat) ? (inspectedVehicle.gLat ?? 0) : 0;
+                    const gLon = Number.isFinite(inspectedVehicle.gLon) ? (inspectedVehicle.gLon ?? 0) : 0;
+                    const gMag = Math.hypot(gLat, gLon);
+                    const gClamp = (val: number) => Math.max(-1, Math.min(1, val / 1.2));
+                    const dotX = 22 + gClamp(gLat) * 15;
+                    const dotY = 22 - gClamp(gLon) * 15;
+                    const throttlePct = Math.round(
+                      Math.max(0, Math.min(1, inspectedVehicle.throttle ?? 0)) * 100
+                    );
+                    const brakePct = Math.round(
+                      Math.max(0, Math.min(1, inspectedVehicle.brake ?? 0)) * 100
+                    );
+                    const gear = Math.max(1, Math.min(6, Math.round(inspectedVehicle.gear ?? 1)));
+                    const rpmPct = Math.round(
+                      Math.max(0, Math.min(1, inspectedVehicle.rpmRatio ?? 0)) * 100
+                    );
+                    const slipDeg = Number.isFinite(inspectedVehicle.slipAngle)
+                      ? ((inspectedVehicle.slipAngle ?? 0) * 180) / Math.PI
+                      : 0;
+                    const damagePct = Math.round(
+                      Math.max(0, Math.min(1, inspectedVehicle.damage ?? 0)) * 100
+                    );
+
+                    return (
+                      <div className="rounded-md border border-slate-200 bg-slate-50/80 px-2 py-1.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[9px] font-semibold uppercase tracking-wide text-slate-500">
+                            Telemetri Fisika
+                          </span>
+                          <span className="font-mono text-[9px] font-semibold text-slate-500 tabular-nums">
+                            {gMag.toFixed(2)}G
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {/* 44x44 G-Force Dot Circle */}
+                          <svg
+                            width="44"
+                            height="44"
+                            viewBox="0 0 44 44"
+                            className="shrink-0 rounded-full bg-white border border-slate-200"
+                            aria-label={`G-Force lateral ${gLat.toFixed(2)}G longitudinal ${gLon.toFixed(2)}G`}
+                          >
+                            <circle cx="22" cy="22" r="16" fill="none" stroke="#E2E8F0" strokeWidth="1" />
+                            <circle cx="22" cy="22" r="8" fill="none" stroke="#E2E8F0" strokeWidth="1" strokeDasharray="2 2" />
+                            <line x1="22" y1="4" x2="22" y2="40" stroke="#CBD5E1" strokeWidth="0.75" />
+                            <line x1="4" y1="22" x2="40" y2="22" stroke="#CBD5E1" strokeWidth="0.75" />
+                            <circle
+                              cx={dotX}
+                              cy={dotY}
+                              r="3.2"
+                              fill={gMag >= 0.45 ? '#F43F5E' : '#10B981'}
+                              stroke="#FFFFFF"
+                              strokeWidth="1"
+                            />
+                          </svg>
+
+                          {/* Gas/Rem bars + Gear/RPM/Slip stats */}
+                          <div className="flex-1 min-w-0 space-y-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="w-6 text-[9px] font-medium text-slate-500">Gas</span>
+                              <div className="flex-1 h-1.5 rounded-full bg-slate-200/80 overflow-hidden">
+                                <div
+                                  className="h-full rounded-full bg-emerald-500"
+                                  style={{ width: `${throttlePct}%` }}
+                                />
+                              </div>
+                              <span className="w-7 text-right font-mono text-[9px] tabular-nums text-slate-700">
+                                {throttlePct}%
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="w-6 text-[9px] font-medium text-slate-500">Rem</span>
+                              <div className="flex-1 h-1.5 rounded-full bg-slate-200/80 overflow-hidden">
+                                <div
+                                  className="h-full rounded-full bg-rose-500"
+                                  style={{ width: `${brakePct}%` }}
+                                />
+                              </div>
+                              <span className="w-7 text-right font-mono text-[9px] tabular-nums text-slate-700">
+                                {brakePct}%
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1 pt-0.5 font-mono text-[9px] tabular-nums">
+                              <span className="rounded bg-slate-800 px-1 py-0.5 font-bold text-white">
+                                G{gear}
+                              </span>
+                              <span className="rounded bg-white border border-slate-200 px-1 py-0.5 text-slate-700">
+                                RPM {rpmPct}%
+                              </span>
+                              <span className="rounded bg-white border border-slate-200 px-1 py-0.5 text-slate-700">
+                                Slip {Math.abs(slipDeg).toFixed(1)}°
+                              </span>
+                              {damagePct > 0 && (
+                                <span className="rounded bg-rose-100 border border-rose-300 px-1 py-0.5 font-bold text-rose-800">
+                                  DMG {damagePct}%
+                                </span>
+                              )}
+                              {inspectedVehicle.lockReason && (
+                                <span className="rounded bg-amber-50 border border-amber-300 px-1 py-0.5 font-semibold text-amber-800">
+                                  {inspectedVehicle.lockReason}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Physics Diagnostics Row */}
                   {(showDiagnostics ||

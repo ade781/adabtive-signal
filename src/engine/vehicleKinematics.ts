@@ -7,6 +7,8 @@
  *   - Interpolation pose capture for fixed-timestep rendering
  */
 
+import { computeFrictionCircleClamp } from './tirePhysics';
+
 export interface BicyclePose {
   x: number;
   y: number;
@@ -14,16 +16,34 @@ export interface BicyclePose {
   wheelAngle: number;
 }
 
+export interface Bicycle2DStepResult {
+  slipRatio: number;
+  slipAngle: number;
+  gLat: number;
+  gLon: number;
+  isSliding: boolean;
+  absActive: boolean;
+}
+
 type VehicleClassLite = 'motor' | 'car' | 'heavy';
 
 const TWO_PI = Math.PI * 2;
 const GRAVITY = 9.81;
 const MAX_WHEEL_ANGLE = 0.72; // ~41.2 deg lock
+const MAX_SLIP_ANGLE_RAD = 0.55;
 const MAX_ARTICULATION_RAD = 0.85; // ~48.7 deg anti-jackknife clamp
 const MAX_MOTOR_LEAN_RAD = 0.42; // ~24 deg roll cap
 const HEAVY_TRAILER_MIN_LENGTH = 8.0;
 const TRAILER_LENGTH_RATIO = 0.42;
 const MOTOR_WHEELBASE_M = 1.35;
+const CAR_WHEELBASE_M = 2.7;
+const HEAVY_WHEELBASE_M = 5.4;
+
+function getWheelbase(vClass: VehicleClassLite): number {
+  if (vClass === 'motor') return MOTOR_WHEELBASE_M;
+  if (vClass === 'heavy') return HEAVY_WHEELBASE_M;
+  return CAR_WHEELBASE_M;
+}
 
 function wrapAngle(angle: number): number {
   let a = angle % TWO_PI;
@@ -122,6 +142,7 @@ export function updateArticulatedTrailer(
     trailerY?: number;
     trailerHeading?: number;
     trailerLength?: number;
+    trailerWidth?: number;
     speed: number;
     isReversing?: boolean;
   },
@@ -130,6 +151,7 @@ export function updateArticulatedTrailer(
 ): void {
   if (!enabled || v.vClass !== 'heavy' || v.length < HEAVY_TRAILER_MIN_LENGTH) {
     v.trailerLength = 0;
+    v.trailerWidth = undefined;
     v.trailerX = undefined;
     v.trailerY = undefined;
     v.trailerHeading = undefined;
@@ -141,6 +163,7 @@ export function updateArticulatedTrailer(
       ? v.trailerLength
       : v.length * TRAILER_LENGTH_RATIO;
   v.trailerLength = trailerLen;
+  v.trailerWidth = Math.max(1.8, v.width * 0.96);
 
   const halfTrailerLen = trailerLen * 0.5;
   // Cab occupies the front (1 - ratio) of total vehicle length; hitch sits at the rear of the cab.
@@ -247,4 +270,288 @@ export function capturePrevPose(v: {
   v.prevX = v.x;
   v.prevY = v.y;
   v.prevHeading = v.heading;
+}
+
+/**
+ * Full 2D kinematic-dynamic bicycle integration step with Kamm's friction circle,
+ * rolling/aero drag, steering actuator rate limits, and un-snapped post-impact sliding.
+ *
+ * Updates `x, y, vx, vy, heading, speed, angularVel, wheelAngle, steerAngle,
+ * slipAngle, slipRatio, gLat, gLon` in place.
+ */
+export function stepBicycle2D(
+  v: {
+    x: number;
+    y: number;
+    vx?: number;
+    vy?: number;
+    heading: number;
+    speed: number;
+    angularVel?: number;
+    steerAngle?: number;
+    wheelAngle?: number;
+    slipAngle?: number;
+    slipRatio?: number;
+    gLat?: number;
+    gLon?: number;
+    vClass: VehicleClassLite;
+    isReversing?: boolean;
+    impactTimer?: number;
+    impactSpin?: number;
+    lateralVelocity: number;
+  },
+  desiredSteer: number,
+  axNet: number,
+  dt: number,
+  mu: number
+): Bicycle2DStepResult {
+  const safeDt = clamp(Number.isFinite(dt) ? dt : 0, 0, 0.1);
+  const safeMu = clamp(Number.isFinite(mu) ? mu : 0.85, 0.15, 1.4);
+  const wheelbase = getWheelbase(v.vClass);
+  const curHeading = Number.isFinite(v.heading) ? wrapAngle(v.heading) : 0;
+  const curSpeed = Math.max(0, Number.isFinite(v.speed) ? v.speed : 0);
+  const signDir = v.isReversing ? -1 : 1;
+
+  let vx =
+    v.vx !== undefined && Number.isFinite(v.vx)
+      ? v.vx
+      : Math.cos(curHeading) * curSpeed * signDir;
+  let vy =
+    v.vy !== undefined && Number.isFinite(v.vy)
+      ? v.vy
+      : Math.sin(curHeading) * curSpeed * signDir;
+
+  // Steering actuator smoothing (class-dependent rack speed)
+  const targetSteer = clamp(Number.isFinite(desiredSteer) ? desiredSteer : 0, -MAX_WHEEL_ANGLE, MAX_WHEEL_ANGLE);
+  const curWheel = clamp(
+    v.wheelAngle !== undefined && Number.isFinite(v.wheelAngle)
+      ? v.wheelAngle
+      : v.steerAngle !== undefined && Number.isFinite(v.steerAngle)
+        ? v.steerAngle
+        : 0,
+    -MAX_WHEEL_ANGLE,
+    MAX_WHEEL_ANGLE
+  );
+  const maxSteerRate = v.vClass === 'motor' ? 4.2 : v.vClass === 'heavy' ? 1.55 : 2.65;
+  const maxDeltaSteer = maxSteerRate * safeDt;
+  const wheelAngle =
+    safeDt > 0
+      ? curWheel + clamp(targetSteer - curWheel, -maxDeltaSteer, maxDeltaSteer)
+      : targetSteer;
+
+  // Branch 1: Un-snapped free coasting & spinning during post-collision impact window
+  if ((v.impactTimer ?? 0) > 0) {
+    let angVel =
+      v.angularVel !== undefined && Number.isFinite(v.angularVel)
+        ? v.angularVel
+        : v.impactSpin !== undefined && Number.isFinite(v.impactSpin)
+          ? v.impactSpin
+          : 0;
+
+    if (safeDt > 0) {
+      angVel *= Math.exp(-3.1 * safeDt);
+      if (Math.abs(angVel) < 0.002) angVel = 0;
+    }
+
+    const nextHeading = wrapAngle(curHeading + angVel * safeDt);
+    const velMag = Math.hypot(vx, vy);
+    const slideDecel = safeMu * GRAVITY * 0.85;
+    let nextAxWorld = 0;
+    let nextAyWorld = 0;
+
+    if (velMag > 0.01 && safeDt > 0) {
+      const decelStep = Math.min(velMag, slideDecel * safeDt);
+      const scale = (velMag - decelStep) / velMag;
+      nextAxWorld = ((vx * scale) - vx) / safeDt;
+      nextAyWorld = ((vy * scale) - vy) / safeDt;
+      vx *= scale;
+      vy *= scale;
+    } else if (velMag <= 0.01) {
+      vx = 0;
+      vy = 0;
+    }
+
+    const nextSpeed = Math.hypot(vx, vy);
+    v.x += vx * safeDt;
+    v.y += vy * safeDt;
+    v.vx = vx;
+    v.vy = vy;
+    v.heading = nextHeading;
+    v.speed = nextSpeed;
+    v.angularVel = clamp(angVel, -4.0, 4.0);
+    v.wheelAngle = wheelAngle;
+    v.steerAngle = wheelAngle;
+
+    const cosH = Math.cos(nextHeading);
+    const sinH = Math.sin(nextHeading);
+    const vLong = vx * cosH + vy * sinH;
+    const vLat = -vx * sinH + vy * cosH;
+    const slipAngle =
+      nextSpeed > 0.25
+        ? clamp(Math.atan2(vLat, Math.abs(vLong) + 0.35), -MAX_SLIP_ANGLE_RAD, MAX_SLIP_ANGLE_RAD)
+        : 0;
+    const slipRatio = clamp(nextSpeed > 0.3 ? 0.55 + Math.min(0.45, Math.abs(vLat) * 0.12) : 0, 0, 1);
+    const gLon = (nextAxWorld * cosH + nextAyWorld * sinH) / GRAVITY;
+    const gLat = (-nextAxWorld * sinH + nextAyWorld * cosH) / GRAVITY;
+
+    v.slipAngle = slipAngle;
+    v.slipRatio = slipRatio;
+    v.gLat = gLat;
+    v.gLon = gLon;
+
+    return {
+      slipRatio,
+      slipAngle,
+      gLat,
+      gLon,
+      isSliding: nextSpeed > 0.4,
+      absActive: false,
+    };
+  }
+
+  // Branch 2: Normal 2D bicycle kinematics coupled with Kamm's friction circle
+  const safeAxNet = Number.isFinite(axNet) ? axNet : 0;
+  const rollRes = 0.14;
+  const aeroCoeff = v.vClass === 'heavy' ? 0.0012 : v.vClass === 'motor' ? 0.0011 : 0.00055;
+  const dragDecel = curSpeed > 0.02 ? rollRes + aeroCoeff * curSpeed * curSpeed : 0;
+  const axReq = safeAxNet - dragDecel;
+  const ayReq = (curSpeed * curSpeed * Math.tan(wheelAngle)) / wheelbase;
+  const brakingReq = safeAxNet < 0 ? clamp(-safeAxNet / (safeMu * GRAVITY), 0, 1) : 0;
+
+  const fc = computeFrictionCircleClamp(axReq, ayReq, safeMu, curSpeed, brakingReq, GRAVITY);
+
+  // Understeer saturation: reduce effective steering angle when lateral grip is exceeded
+  let effWheelAngle = wheelAngle;
+  const absAyReq = Math.abs(ayReq);
+  if (absAyReq > 1e-4) {
+    const latGripRatio = clamp(Math.abs(fc.ay) / absAyReq, 0.25, 1.0);
+    if (latGripRatio < 0.999) {
+      effWheelAngle = Math.atan(Math.tan(wheelAngle) * latGripRatio);
+    }
+  }
+
+  const signedSpeed = v.isReversing ? -curSpeed : curSpeed;
+  const nextHeading = stepBicycleHeading(curHeading, effWheelAngle, signedSpeed, wheelbase, safeDt);
+  const angularVel = safeDt > 1e-5 ? clamp(wrapAngle(nextHeading - curHeading) / safeDt, -4.0, 4.0) : 0;
+
+  // Integrate non-negative speed magnitude (reverse keeps heading inverted via signDir)
+  const nextSpeed = Math.max(0, curSpeed + fc.ax * safeDt);
+  const nextSignedSpeed = v.isReversing ? -nextSpeed : nextSpeed;
+
+  const slipAngle = clamp(fc.slipAngle, -MAX_SLIP_ANGLE_RAD, MAX_SLIP_ANGLE_RAD);
+  const moveAngle = v.isReversing
+    ? nextHeading
+    : wrapAngle(nextHeading + clamp(slipAngle * 0.45, -0.35, 0.35));
+
+  const nextVx = Math.cos(moveAngle) * nextSignedSpeed;
+  const nextVy = Math.sin(moveAngle) * nextSignedSpeed;
+
+  v.x += nextVx * safeDt;
+  v.y += nextVy * safeDt;
+  v.vx = nextVx;
+  v.vy = nextVy;
+  v.heading = nextHeading;
+  v.speed = nextSpeed;
+  v.angularVel = angularVel;
+  v.wheelAngle = wheelAngle;
+  v.steerAngle = wheelAngle;
+
+  const gLat = fc.ay / GRAVITY;
+  const gLon = fc.ax / GRAVITY;
+  v.slipAngle = slipAngle;
+  v.slipRatio = fc.slipRatio;
+  v.gLat = gLat;
+  v.gLon = gLon;
+
+  return {
+    slipRatio: fc.slipRatio,
+    slipAngle,
+    gLat,
+    gLon,
+    isSliding: fc.isSliding,
+    absActive: fc.absActive,
+  };
+}
+
+/**
+ * Projects a free 2D world pose back onto its reference path progress (`distanceAlongPath`)
+ * and signed `lateralOffset` (LHT Indonesia sign: + = left/curb, - = right/median/oncoming)
+ * using an O(1) windowed search (`±14m`, 2.0m coarse step + local tangent refinement)
+ * without snapping the vehicle's world coordinates.
+ */
+export function projectPoseToPathProgress(
+  v: {
+    x: number;
+    y: number;
+    distanceAlongPath: number;
+    lateralOffset: number;
+    totalPathLength: number;
+  },
+  path: {
+    totalPathLength: number;
+    sample: (d: number) => { x: number; y: number; heading: number };
+  },
+  prevDistHint?: number
+): { distanceAlongPath: number; lateralOffset: number } {
+  const totalLen = Math.max(0.01, path.totalPathLength);
+  const hint =
+    prevDistHint !== undefined && Number.isFinite(prevDistHint)
+      ? prevDistHint
+      : Number.isFinite(v.distanceAlongPath)
+        ? v.distanceAlongPath
+        : 0;
+  const center = clamp(hint, 0, totalLen);
+  const minD = Math.max(0, center - 14.0);
+  const maxD = Math.min(totalLen, center + 14.0);
+
+  let bestD = center;
+  let bestDistSq = Infinity;
+
+  // Coarse pass with 2.0m steps
+  for (let d = minD; d <= maxD; d += 2.0) {
+    const s = path.sample(d);
+    const dx = v.x - s.x;
+    const dy = v.y - s.y;
+    const dSq = dx * dx + dy * dy;
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestD = d;
+    }
+  }
+  // Ensure upper endpoint is always checked
+  if (maxD > minD) {
+    const sEnd = path.sample(maxD);
+    const dxEnd = v.x - sEnd.x;
+    const dyEnd = v.y - sEnd.y;
+    const dSqEnd = dxEnd * dxEnd + dyEnd * dyEnd;
+    if (dSqEnd < bestDistSq) {
+      bestDistSq = dSqEnd;
+      bestD = maxD;
+    }
+  }
+
+  // Fine local tangent projection (2 passes handle tight curves accurately)
+  let projD = bestD;
+  for (let iter = 0; iter < 2; iter++) {
+    const s = path.sample(projD);
+    const cosH = Math.cos(s.heading);
+    const sinH = Math.sin(s.heading);
+    const dx = v.x - s.x;
+    const dy = v.y - s.y;
+    const along = dx * cosH + dy * sinH;
+    projD = clamp(projD + clamp(along, -2.5, 2.5), 0, totalLen);
+  }
+
+  const finalSample = path.sample(projD);
+  const cosH = Math.cos(finalSample.heading);
+  const sinH = Math.sin(finalSample.heading);
+  const dx = v.x - finalSample.x;
+  const dy = v.y - finalSample.y;
+  // LHT Indonesia left-hand normal in Canvas Y-down: (sinH, -cosH) -> + = left/curb
+  const lateralOffset = dx * sinH - dy * cosH;
+
+  return {
+    distanceAlongPath: projD,
+    lateralOffset: Number.isFinite(lateralOffset) ? lateralOffset : v.lateralOffset,
+  };
 }

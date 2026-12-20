@@ -13,6 +13,13 @@ const USER_SNAP_MAX_DIST = 10.0;
 const BLOCK_LOOKAHEAD_DIST = 26.0;
 const MIN_ZONE_SPACING = 12.0;
 
+const ANGKOT_APPROACH_SEC = 2.6;
+const ANGKOT_STOPPED_SEC = 2.0;
+const ANGKOT_DEPART_SEC = 2.6;
+const ANGKOT_SLIDE_DIST_M = 9.0;
+const ROADWORK_TAPER_LENGTH_M = 6.5;
+const FLAGMAN_CYCLE_SEC = 9.0;
+
 export interface FrictionVehicleQuery {
   x: number;
   y: number;
@@ -37,7 +44,16 @@ interface InternalZone {
   laneIndex: number;
   distanceAlongPath: number;
   distBeforeStop: number;
+  baseDistBeforeStop: number;
   globalLat: number;
+  baseGlobalLat: number;
+  trafficLaneCenter: number;
+  armSetback: number;
+  armLength: number;
+  armOutDirX: number;
+  armOutDirY: number;
+  armInLeftX: number;
+  armInLeftY: number;
   x: number;
   y: number;
   heading: number;
@@ -45,6 +61,13 @@ interface InternalZone {
   length: number;
   kind: SideFrictionZone['kind'];
   remainingSec: number;
+  totalDurationSec: number;
+  phaseTimer: number;
+  flagmanTimer: number;
+  phase: NonNullable<SideFrictionZone['phase']>;
+  hazardBlink: boolean;
+  taperLength: number;
+  flagmanState?: 'go' | 'stop';
   isUserPlaced: boolean;
   label: string;
 }
@@ -64,7 +87,39 @@ function cloneZone(z: InternalZone): SideFrictionZone {
     remainingSec: z.remainingSec,
     isUserPlaced: z.isUserPlaced,
     label: z.label,
+    phase: z.phase,
+    hazardBlink: z.hazardBlink,
+    taperLength: z.taperLength,
+    flagmanState: z.flagmanState,
   };
+}
+
+/**
+ * Returns 4 cone world coordinates tapering diagonally upstream of a roadwork zone
+ * so Canvas rendering can place traffic cones cleanly without guessing geometry.
+ */
+export function getRoadworkTaperPoints(zone: SideFrictionZone): Array<{ x: number; y: number }> {
+  const fx = Math.cos(zone.heading);
+  const fy = Math.sin(zone.heading);
+  // In Canvas Y-down LHT coordinates, left of travel heading (fx, fy) is (fy, -fx)
+  const lx = fy;
+  const ly = -fx;
+  const halfLen = zone.length * 0.5;
+  const halfW = zone.width * 0.5;
+  const taperLen = zone.taperLength && zone.taperLength > 0 ? zone.taperLength : ROADWORK_TAPER_LENGTH_M;
+
+  const points: Array<{ x: number; y: number }> = new Array(4);
+  for (let i = 0; i < 4; i++) {
+    const frac = i / 3;
+    const upstream = halfLen + (i === 0 ? 0.15 : taperLen * frac);
+    // Start at right/median edge just upstream of zone, widening to left/curb edge upstream
+    const latShift = -halfW + zone.width * frac;
+    points[i] = {
+      x: zone.x - fx * upstream + lx * latShift,
+      y: zone.y - fy * upstream + ly * latShift,
+    };
+  }
+  return points;
 }
 
 /**
@@ -77,6 +132,7 @@ export class SideFrictionSystem {
   private pool: InternalZone[] = [];
   private nextId = 1;
   private spawnCooldown = 3.5;
+  private simClock = 0;
 
   private snapshotBuf: SideFrictionZone[] = [];
   private hitZoneScratch: SideFrictionZone = {
@@ -91,6 +147,10 @@ export class SideFrictionSystem {
     length: 0,
     kind: 'parked',
     remainingSec: 0,
+    phase: 'static',
+    hazardBlink: false,
+    taperLength: 0,
+    flagmanState: undefined,
   };
   private hitScratch: FrictionZoneHit = {
     zone: this.hitZoneScratch,
@@ -106,6 +166,7 @@ export class SideFrictionSystem {
     this.snapshotBuf.length = 0;
     this.nextId = 1;
     this.spawnCooldown = 3.5;
+    this.simClock = 0;
   }
 
   public clearUserRoadwork(): void {
@@ -194,8 +255,17 @@ export class SideFrictionSystem {
     z.armId = bestArm.def.id;
     z.laneIndex = bestLane;
     z.distBeforeStop = bestDistBeforeStop;
+    z.baseDistBeforeStop = bestDistBeforeStop;
     z.distanceAlongPath = Math.max(0, bestArm.def.length - bestDistBeforeStop);
     z.globalLat = laneCenter;
+    z.baseGlobalLat = laneCenter;
+    z.trafficLaneCenter = laneCenter;
+    z.armSetback = bestArm.setback;
+    z.armLength = bestArm.def.length;
+    z.armOutDirX = bestArm.outDir.x;
+    z.armOutDirY = bestArm.outDir.y;
+    z.armInLeftX = bestArm.inLeftNormal.x;
+    z.armInLeftY = bestArm.inLeftNormal.y;
     z.x = bestArm.outDir.x * alongOut + bestArm.inLeftNormal.x * laneCenter;
     z.y = bestArm.outDir.y * alongOut + bestArm.inLeftNormal.y * laneCenter;
     z.heading = Math.atan2(bestArm.inDir.y, bestArm.inDir.x);
@@ -203,6 +273,13 @@ export class SideFrictionSystem {
     z.length = 5.2;
     z.kind = 'roadwork';
     z.remainingSec = USER_ROADWORK_DURATION_SEC;
+    z.totalDurationSec = USER_ROADWORK_DURATION_SEC;
+    z.phaseTimer = 0;
+    z.flagmanTimer = 0;
+    z.phase = 'static';
+    z.hazardBlink = false;
+    z.taperLength = ROADWORK_TAPER_LENGTH_M;
+    z.flagmanState = 'go';
     z.isUserPlaced = true;
     z.label = 'Galian Jalan';
 
@@ -217,6 +294,8 @@ export class SideFrictionSystem {
     rng: () => number
   ): void {
     if (!Number.isFinite(dt) || dt <= 0) return;
+    this.simClock += dt;
+    const blinkOn = Math.floor(this.simClock * 2.5) % 2 === 0;
 
     let autoCount = 0;
     let writeIdx = 0;
@@ -234,6 +313,20 @@ export class SideFrictionSystem {
         }
         autoCount++;
       }
+
+      if (z.kind === 'angkot-stop') {
+        this.stepAngkotZone(z, dt, blinkOn);
+      } else if (z.kind === 'roadwork') {
+        z.taperLength = ROADWORK_TAPER_LENGTH_M;
+        z.phase = 'static';
+        z.hazardBlink = false;
+        z.flagmanTimer += dt;
+        z.flagmanState = Math.floor(z.flagmanTimer / FLAGMAN_CYCLE_SEC) % 2 === 0 ? 'go' : 'stop';
+      } else {
+        z.phase = 'static';
+        z.hazardBlink = false;
+      }
+
       this.zones[writeIdx++] = z;
     }
     this.zones.length = writeIdx;
@@ -270,6 +363,10 @@ export class SideFrictionSystem {
         snap.remainingSec = z.remainingSec;
         snap.isUserPlaced = z.isUserPlaced;
         snap.label = z.label;
+        snap.phase = z.phase;
+        snap.hazardBlink = z.hazardBlink;
+        snap.taperLength = z.taperLength;
+        snap.flagmanState = z.flagmanState;
       }
     }
     return this.snapshotBuf.slice(0, n);
@@ -349,11 +446,58 @@ export class SideFrictionSystem {
     hz.remainingSec = bestZone.remainingSec;
     hz.isUserPlaced = bestZone.isUserPlaced;
     hz.label = bestZone.label;
+    hz.phase = bestZone.phase;
+    hz.hazardBlink = bestZone.hazardBlink;
+    hz.taperLength = bestZone.taperLength;
+    hz.flagmanState = bestZone.flagmanState;
 
     this.hitScratch.zone = hz;
     this.hitScratch.gap = bestGap;
     this.hitScratch.suggestShiftDir = bestShift;
     return this.hitScratch;
+  }
+
+  private stepAngkotZone(z: InternalZone, dt: number, blinkOn: boolean): void {
+    z.phaseTimer += dt;
+    const elapsed = z.phaseTimer;
+    const departStart = Math.max(ANGKOT_APPROACH_SEC + ANGKOT_STOPPED_SEC, z.totalDurationSec - ANGKOT_DEPART_SEC);
+    const maxDist = Math.max(z.baseDistBeforeStop, z.armLength - 4.0);
+
+    if (elapsed < ANGKOT_APPROACH_SEC) {
+      z.phase = 'approaching';
+      z.hazardBlink = false;
+      const t = elapsed / ANGKOT_APPROACH_SEC;
+      // Ease-out deceleration into curb stop spot
+      const ease = 1 - (1 - t) * (1 - t);
+      const startDist = Math.min(maxDist, z.baseDistBeforeStop + ANGKOT_SLIDE_DIST_M);
+      z.distBeforeStop = startDist + (z.baseDistBeforeStop - startDist) * ease;
+      z.globalLat = z.trafficLaneCenter + (z.baseGlobalLat - z.trafficLaneCenter) * ease;
+    } else if (elapsed < ANGKOT_APPROACH_SEC + ANGKOT_STOPPED_SEC) {
+      z.phase = 'stopped';
+      z.hazardBlink = blinkOn;
+      z.distBeforeStop = z.baseDistBeforeStop;
+      z.globalLat = z.baseGlobalLat;
+    } else if (elapsed < departStart) {
+      z.phase = 'boarding';
+      z.hazardBlink = blinkOn;
+      z.distBeforeStop = z.baseDistBeforeStop;
+      z.globalLat = z.baseGlobalLat;
+    } else {
+      z.phase = 'departing';
+      z.hazardBlink = blinkOn;
+      const departDur = Math.max(0.5, z.totalDurationSec - departStart);
+      const t = Math.min(1, (elapsed - departStart) / departDur);
+      // Ease-in acceleration back into inbound traffic
+      const ease = t * t;
+      const endDist = Math.max(4.0, z.baseDistBeforeStop - ANGKOT_SLIDE_DIST_M);
+      z.distBeforeStop = z.baseDistBeforeStop + (endDist - z.baseDistBeforeStop) * ease;
+      z.globalLat = z.baseGlobalLat + (z.trafficLaneCenter - z.baseGlobalLat) * ease;
+    }
+
+    z.distanceAlongPath = Math.max(0, z.armLength - z.distBeforeStop);
+    const alongOut = z.armSetback + z.distBeforeStop;
+    z.x = z.armOutDirX * alongOut + z.armInLeftX * z.globalLat;
+    z.y = z.armOutDirY * alongOut + z.armInLeftY * z.globalLat;
   }
 
   private trySpawnAutoZone(topology: CompiledTopology, rng: () => number): void {
@@ -377,27 +521,55 @@ export class SideFrictionSystem {
 
       const isAngkot = rng() < 0.62;
       const laneW = arm.def.inLaneWidths[curbLane] ?? 3.2;
+      const trafficLaneCenter = arm.inLaneCenters[curbLane];
       // Nudge slightly closer to the curb edge for authentic Indonesian curbside friction
-      const laneCenter = arm.inLaneCenters[curbLane] + Math.min(0.45, laneW * 0.14);
-      const alongOut = arm.setback + distBeforeStop;
+      const curbCenter = trafficLaneCenter + Math.min(0.45, laneW * 0.14);
+      const duration =
+        AUTO_MIN_DURATION_SEC + rng() * (AUTO_MAX_DURATION_SEC - AUTO_MIN_DURATION_SEC);
 
       const z = this.allocZone();
       z.id = this.nextId++;
       z.armId = armId;
       z.laneIndex = curbLane;
-      z.distBeforeStop = distBeforeStop;
-      z.distanceAlongPath = Math.max(0, arm.def.length - distBeforeStop);
-      z.globalLat = laneCenter;
-      z.x = arm.outDir.x * alongOut + arm.inLeftNormal.x * laneCenter;
-      z.y = arm.outDir.y * alongOut + arm.inLeftNormal.y * laneCenter;
+      z.baseDistBeforeStop = distBeforeStop;
+      z.baseGlobalLat = curbCenter;
+      z.trafficLaneCenter = trafficLaneCenter;
+      z.armSetback = arm.setback;
+      z.armLength = arm.def.length;
+      z.armOutDirX = arm.outDir.x;
+      z.armOutDirY = arm.outDir.y;
+      z.armInLeftX = arm.inLeftNormal.x;
+      z.armInLeftY = arm.inLeftNormal.y;
       z.heading = Math.atan2(arm.inDir.y, arm.inDir.x);
       z.width = isAngkot ? 1.9 : 1.8;
       z.length = isAngkot ? 4.6 : 4.2;
       z.kind = isAngkot ? 'angkot-stop' : 'parked';
-      z.remainingSec =
-        AUTO_MIN_DURATION_SEC + rng() * (AUTO_MAX_DURATION_SEC - AUTO_MIN_DURATION_SEC);
+      z.remainingSec = duration;
+      z.totalDurationSec = duration;
+      z.phaseTimer = 0;
+      z.flagmanTimer = 0;
+      z.taperLength = 0;
+      z.flagmanState = undefined;
       z.isUserPlaced = false;
       z.label = isAngkot ? 'Angkot Ngetem' : 'Parkir Bahu';
+
+      if (isAngkot) {
+        const startDist = Math.min(Math.max(distBeforeStop, arm.def.length - 4.0), distBeforeStop + ANGKOT_SLIDE_DIST_M);
+        z.distBeforeStop = startDist;
+        z.globalLat = trafficLaneCenter;
+        z.phase = 'approaching';
+        z.hazardBlink = false;
+      } else {
+        z.distBeforeStop = distBeforeStop;
+        z.globalLat = curbCenter;
+        z.phase = 'static';
+        z.hazardBlink = false;
+      }
+
+      z.distanceAlongPath = Math.max(0, arm.def.length - z.distBeforeStop);
+      const alongOut = arm.setback + z.distBeforeStop;
+      z.x = arm.outDir.x * alongOut + arm.inLeftNormal.x * z.globalLat;
+      z.y = arm.outDir.y * alongOut + arm.inLeftNormal.y * z.globalLat;
 
       this.zones.push(z);
       return;
@@ -422,7 +594,16 @@ export class SideFrictionSystem {
         laneIndex: 0,
         distanceAlongPath: 0,
         distBeforeStop: 0,
+        baseDistBeforeStop: 0,
         globalLat: 0,
+        baseGlobalLat: 0,
+        trafficLaneCenter: 0,
+        armSetback: 0,
+        armLength: 0,
+        armOutDirX: 0,
+        armOutDirY: 0,
+        armInLeftX: 0,
+        armInLeftY: 0,
         x: 0,
         y: 0,
         heading: 0,
@@ -430,6 +611,13 @@ export class SideFrictionSystem {
         length: 0,
         kind: 'parked',
         remainingSec: 0,
+        totalDurationSec: 0,
+        phaseTimer: 0,
+        flagmanTimer: 0,
+        phase: 'static',
+        hazardBlink: false,
+        taperLength: 0,
+        flagmanState: undefined,
         isUserPlaced: false,
         label: '',
       }

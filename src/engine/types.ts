@@ -116,6 +116,9 @@ export interface SimConfig {
   incidentsEnabled?: boolean;    // Near-miss TTC & rare fender-bender/breakdown lane blocks (default true)
   articulationEnabled?: boolean; // Articulated trailer hitch physics for heavy vehicles (default true)
   fixedTimestepHz?: number;      // Deterministic physics rate (default 60)
+  physicsMode?: '2d-bicycle' | 'legacy-rail'; // True 2D bicycle physics (default '2d-bicycle')
+  directorEnabled?: boolean;     // Live random-event director in sandbox (auto-on in challenges)
+  cameraShakeEnabled?: boolean;  // Subtle camera micro-shake on collisions (default true)
 
   // Optional scenario metadata for Excel evaluation report & landmark rendering
   environmentId?: string;
@@ -124,6 +127,31 @@ export interface SimConfig {
 }
 
 export type LosGrade = 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
+export type RankGrade = 'S' | 'A' | 'B' | 'C' | 'D' | 'F';
+export type SignalControlMode = 'auto' | 'hold' | 'all-red' | 'flash-yellow';
+
+export interface ManualInputState {
+  throttle: number; // 0..1
+  brake: number;    // 0..1
+  steer: number;    // -1 (left) .. +1 (right)
+  handbrake?: boolean;
+  horn?: boolean;
+}
+
+export interface DetectorLoopState {
+  near: boolean;      // 0..8m upstream of stop line
+  far: boolean;       // 25..40m upstream of stop line
+  occupancy: number;  // 0..1
+}
+
+export interface ActiveDirectorEvent {
+  id: string;
+  kind: 'sudden_downpour' | 'school_crossing' | 'emergency_convoy' | 'truck_breakdown' | 'sensor_blackout';
+  label: string;
+  desc: string;
+  remainingSec: number;
+  durationSec: number;
+}
 
 export interface Pedestrian {
   id: number;
@@ -136,6 +164,10 @@ export interface Pedestrian {
   state: 'waiting' | 'crossing' | 'done';
   isJaywalking?: boolean;
   waitTime: number;
+  vx?: number;
+  vy?: number;
+  panicLevel?: number; // 0..1
+  groupKind?: 'normal' | 'school' | 'market';
 }
 
 export interface SideFrictionZone {
@@ -152,6 +184,10 @@ export interface SideFrictionZone {
   remainingSec: number;
   isUserPlaced?: boolean;
   label?: string;
+  phase?: 'approaching' | 'stopped' | 'boarding' | 'departing' | 'static';
+  hazardBlink?: boolean;
+  taperLength?: number;
+  flagmanState?: 'go' | 'stop';
 }
 
 export interface IncidentEvent {
@@ -190,6 +226,15 @@ export interface GameplayMetrics {
   challengeCompleted?: boolean;
   challengePassed?: boolean;
   challengeSummary?: string;
+  comboCount?: number;
+  comboMultiplier?: number;
+  maxCombo?: number;
+  scoreTotal?: number;
+  stars?: 0 | 1 | 2 | 3;
+  rank?: RankGrade;
+  activeEventLabel?: string;
+  activeEventRemaining?: number;
+  interventionCooldownSec?: number;
 }
 
 export interface GroundTruthObservation {
@@ -283,12 +328,29 @@ export interface Vehicle {
   trailerY?: number;
   trailerHeading?: number;
   trailerLength?: number;
+  trailerWidth?: number;
   isEmergency?: boolean;
   emergencyKind?: 'ambulance' | 'fire';
   lockReason?: string;
   blockerId?: number;
   ttcMin?: number;
   inIncidentId?: number;
+  // 2D bicycle, friction-circle, powertrain & manual-drive telemetry
+  vx?: number;
+  vy?: number;
+  angularVel?: number;
+  slipAngle?: number;
+  slipRatio?: number;
+  gLat?: number;
+  gLon?: number;
+  throttle?: number;
+  brake?: number;
+  gear?: number;
+  rpmRatio?: number;
+  loadFactor?: number;
+  isPlayerControlled?: boolean;
+  damage?: number;
+  impactTimer?: number;
 }
 
 export interface PhaseRecord {
@@ -326,6 +388,9 @@ export interface SignalState {
   armLights: Record<ArmId, SignalColor>;
   // Multi-phase & arbitrary-arm signal extension
   multiPhase?: ActiveSignalSnapshot;
+  mode?: SignalControlMode;
+  holdArmId?: string | null;
+  detectorLoops?: Record<string, DetectorLoopState>;
 }
 
 export interface EnvironmentTelemetry {
@@ -387,6 +452,9 @@ export interface SimStats {
   emergencyServedCount?: number;
   emergencyPreemption?: EmergencyPreemptionState;
   gameplay?: GameplayMetrics;
+  activeDirectorEvent?: ActiveDirectorEvent | null;
+  playerVehicleId?: number | null;
+  physicsAlpha?: number;
   driverStats?: Record<DriverArchetype, ArchetypeStat>;
   environment?: EnvironmentTelemetry;
   phaseHistory: PhaseRecord[];   // newest first

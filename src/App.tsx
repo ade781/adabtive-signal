@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { IntersectionCanvas } from './canvas/IntersectionCanvas';
+import { VfxSystem } from './canvas/vfxSystem';
 import { GameplayBar, MapInteractionTool } from './components/GameplayBar';
 import { LabModal } from './components/LabModal';
 import { QuickSidebar } from './components/QuickSidebar';
@@ -12,10 +13,18 @@ import { MAP_OVERLAY_PRESETS } from './engine/driverIntelligence';
 import { SCENARIO_CHALLENGES } from './engine/gameplayMetrics';
 import { MAP_CONTEXTS } from './engine/mapContextAI';
 import { cloneTopology, GIWANGAN_TOPOLOGY } from './engine/samplingBlueprints';
+import { SimEvent } from './engine/simEvents';
 import { DEFAULT_CONFIG, TrafficSimulation } from './engine/simulation';
 import { simConfigToTopology } from './engine/topologyBuilder';
 import { IntersectionTopology } from './engine/topologyTypes';
-import { DriverArchetype, MapOverlayLayers, SimConfig, SimSnapshot } from './engine/types';
+import {
+  DriverArchetype,
+  ManualInputState,
+  MapOverlayLayers,
+  SignalControlMode,
+  SimConfig,
+  SimSnapshot,
+} from './engine/types';
 import { soundEngine } from './utils/soundEngine';
 
 export type AppView = 'simulator' | 'draw' | 'settings';
@@ -91,6 +100,8 @@ function AppContent() {
   }));
   const [focusedArchetype, setFocusedArchetype] = useState<DriverArchetype | null>(null);
   const [selectedVehicleId, setSelectedVehicleId] = useState<number | null>(null);
+  const [followVehicleId, setFollowVehicleId] = useState<number | null>(null);
+  const [playerVehicleId, setPlayerVehicleId] = useState<number | null>(null);
   const [interactionTool, setInteractionTool] = useState<MapInteractionTool>('select');
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [isMuted, setIsMuted] = useState(() => soundEngine.isMuted());
@@ -102,10 +113,29 @@ function AppContent() {
   const [isExporting, setIsExporting] = useState(false);
   const [exportStatus, setExportStatus] = useState<ExportStatus | null>(null);
   const exportTimerRef = useRef<number | null>(null);
-  const prevIncidentCountRef = useRef<number>(0);
+
+  // Ide #5, #10, #11, #12 refs for decoupled 60fps rendering, VFX, spatial audio & manual drive
+  const physicsAlphaRef = useRef<number>(0.55);
+  const vfxRef = useRef<VfxSystem | null>(null);
+  if (vfxRef.current === null) {
+    vfxRef.current = new VfxSystem();
+  }
+  const eventsBufRef = useRef<SimEvent[]>([]);
+  const keysRef = useRef<Set<string>>(new Set());
+  const followVehicleIdRef = useRef<number | null>(null);
+  const playerVehicleIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    followVehicleIdRef.current = followVehicleId;
+  }, [followVehicleId]);
+
+  useEffect(() => {
+    playerVehicleIdRef.current = playerVehicleId;
+  }, [playerVehicleId]);
 
   useEffect(() => {
     if (!running || activeView !== 'simulator') {
+      physicsAlphaRef.current = sim.getPhysicsAlpha();
       snapshotRef.current = sim.getSnapshot();
       setUiSnapshot(snapshotRef.current);
       setDrawTick((t) => t + 1);
@@ -126,6 +156,7 @@ function AppContent() {
         sim.step(stepDt);
       }
 
+      physicsAlphaRef.current = sim.getPhysicsAlpha();
       snapshotRef.current = sim.getSnapshot();
 
       if (now - lastUiSyncRef.current >= UI_THROTTLE_MS) {
@@ -133,22 +164,41 @@ function AppContent() {
         const snap = snapshotRef.current;
         setUiSnapshot(snap);
 
-        // Drive contextual Web Audio feedback safely when unmuted
+        // Sync player control state if the controlled vehicle exited the map
+        const nextPlayerId = snap.stats.playerVehicleId ?? null;
+        if (playerVehicleIdRef.current !== nextPlayerId) {
+          playerVehicleIdRef.current = nextPlayerId;
+          setPlayerVehicleId(nextPlayerId);
+          if (nextPlayerId === null) {
+            keysRef.current.clear();
+          }
+        }
+
+        // Ide #10 & #11: Event-driven VFX & spatialized Web Audio feedback
+        let listenerX = 0;
+        let listenerY = 0;
+        const activeFollowId = followVehicleIdRef.current;
+        if (activeFollowId !== null) {
+          for (let i = 0; i < snap.vehicles.length; i++) {
+            const v = snap.vehicles[i];
+            if (v.id === activeFollowId) {
+              listenerX = v.x;
+              listenerY = v.y;
+              break;
+            }
+          }
+        }
+
+        const events = sim.drainEvents(eventsBufRef.current);
+        if (events.length > 0) {
+          vfxRef.current?.ingestEvents(events, snap.config.cameraShakeEnabled !== false);
+          if (!soundEngine.isMuted()) {
+            soundEngine.consumeEvents(events, listenerX, listenerY);
+          }
+        }
         if (!soundEngine.isMuted()) {
-          soundEngine.updateRainAmbience(snap.stats.environment?.rainIntensity ?? 0);
-          if (snap.stats.emergencyPreemption?.active) {
-            soundEngine.playSirenPulse();
-          }
-          const incCount = snap.stats.incidentCount ?? 0;
-          if (incCount > prevIncidentCountRef.current) {
-            soundEngine.playCollision();
-          }
-          prevIncidentCountRef.current = incCount;
-          if (snap.vehicles.some((v) => (v.frustration ?? 0) > 0.85 && v.speed < 1.2)) {
-            soundEngine.playHorn(0.6);
-          }
-        } else {
-          prevIncidentCountRef.current = snap.stats.incidentCount ?? 0;
+          const density = Math.min(1, snap.vehicles.length / 40);
+          soundEngine.updateAmbientCity(density, snap.stats.environment?.rainIntensity ?? 0);
         }
       }
 
@@ -164,6 +214,12 @@ function AppContent() {
       sim.updateConfig(partial);
       if ('customTopology' in partial || 'environmentId' in partial) {
         setSelectedVehicleId(null);
+        followVehicleIdRef.current = null;
+        setFollowVehicleId(null);
+        playerVehicleIdRef.current = null;
+        setPlayerVehicleId(null);
+        keysRef.current.clear();
+        sim.setPlayerVehicle(null);
       }
       snapshotRef.current = sim.getSnapshot();
       setUiSnapshot(snapshotRef.current);
@@ -192,6 +248,12 @@ function AppContent() {
       environment: { weather: 'clear', dynamicWeather: false, timeMode: 'static' },
     });
     setSelectedVehicleId(null);
+    followVehicleIdRef.current = null;
+    setFollowVehicleId(null);
+    playerVehicleIdRef.current = null;
+    setPlayerVehicleId(null);
+    keysRef.current.clear();
+    sim.setPlayerVehicle(null);
     snapshotRef.current = sim.getSnapshot();
     setUiSnapshot(snapshotRef.current);
     setInspectorConfig(snapshotRef.current.config);
@@ -199,9 +261,16 @@ function AppContent() {
   }, [sim]);
 
   const handleReset = useCallback(() => {
+    sim.setPlayerVehicle(null);
     sim.reset();
-    prevIncidentCountRef.current = 0;
+    vfxRef.current?.reset();
+    eventsBufRef.current.length = 0;
+    keysRef.current.clear();
     setSelectedVehicleId(null);
+    followVehicleIdRef.current = null;
+    setFollowVehicleId(null);
+    playerVehicleIdRef.current = null;
+    setPlayerVehicleId(null);
     snapshotRef.current = sim.getSnapshot();
     setUiSnapshot(snapshotRef.current);
     setDrawTick((t) => t + 1);
@@ -267,9 +336,16 @@ function AppContent() {
         }
       }
       sim.setActiveChallenge(id);
+      sim.setPlayerVehicle(null);
       sim.reset();
-      prevIncidentCountRef.current = 0;
+      vfxRef.current?.reset();
+      eventsBufRef.current.length = 0;
+      keysRef.current.clear();
       setSelectedVehicleId(null);
+      followVehicleIdRef.current = null;
+      setFollowVehicleId(null);
+      playerVehicleIdRef.current = null;
+      setPlayerVehicleId(null);
       setRunning(true);
       soundEngine.playClick();
       syncAfterAction();
@@ -375,6 +451,14 @@ function AppContent() {
   const handleSelectVehicle = useCallback((id: number | null) => {
     setSelectedVehicleId(id);
   }, []);
+  const handleToggleFollowVehicle = useCallback((id: number | null) => {
+    followVehicleIdRef.current = id;
+    setFollowVehicleId(id);
+  }, []);
+  const handleStopFollow = useCallback(() => {
+    followVehicleIdRef.current = null;
+    setFollowVehicleId(null);
+  }, []);
   const handleZoomReset = useCallback(() => setZoom(1), []);
   const handleZoomChange = useCallback((nextZoom: number) => {
     if (!Number.isFinite(nextZoom)) return;
@@ -390,6 +474,89 @@ function AppContent() {
       exportTimerRef.current = null;
     }, 4000);
   }, []);
+  const handleTogglePlayerDrive = useCallback(
+    (id: number | null) => {
+      sim.setPlayerVehicle(id);
+      const activeId = sim.getPlayerVehicleId();
+      playerVehicleIdRef.current = activeId;
+      setPlayerVehicleId(activeId);
+      keysRef.current.clear();
+      if (activeId !== null) {
+        setSelectedVehicleId(activeId);
+        followVehicleIdRef.current = activeId;
+        setFollowVehicleId(activeId);
+        soundEngine.playClick();
+        showExportToast({
+          type: 'success',
+          message: `Kendali manual aktif pada kendaraan #${activeId} (Esc lepas)`,
+        });
+      } else {
+        sim.setPlayerInput(null);
+        soundEngine.playClick();
+        if (id !== null) {
+          showExportToast({
+            type: 'warning',
+            message: 'Kendaraan tidak dapat dikemudikan saat ini',
+          });
+        }
+      }
+      syncAfterAction();
+    },
+    [sim, syncAfterAction, showExportToast]
+  );
+  const handleSignalClick = useCallback(
+    (armId: string, shiftKey: boolean) => {
+      soundEngine.playClick();
+      if (shiftKey) {
+        sim.toggleHoldArm(armId);
+        const snap = sim.getSnapshot();
+        const isHeld = snap.signal.mode === 'hold' && snap.signal.holdArmId === armId;
+        showExportToast({
+          type: isHeld ? 'warning' : 'success',
+          message: isHeld
+            ? `Hold hijau dikunci pada lengan ${armId}`
+            : `Hold hijau lengan ${armId} dilepas (Auto)`,
+        });
+      } else {
+        sim.overrideSignalToArm(armId);
+        showExportToast({
+          type: 'success',
+          message: `Prioritas lampu dialihkan ke lengan ${armId}`,
+        });
+      }
+      syncAfterAction();
+    },
+    [sim, syncAfterAction, showExportToast]
+  );
+  const handleSetSignalMode = useCallback(
+    (mode: SignalControlMode) => {
+      sim.setSignalMode(mode);
+      soundEngine.playClick();
+      const label =
+        mode === 'all-red'
+          ? 'Mode darurat: All-Red aktif'
+          : mode === 'flash-yellow'
+            ? 'Mode hati-hati: Flash Kuning aktif'
+            : mode === 'hold'
+              ? 'Mode Hold Hijau aktif'
+              : 'Mode lampu kembali Auto';
+      showExportToast({
+        type: mode === 'all-red' ? 'warning' : 'success',
+        message: label,
+      });
+      syncAfterAction();
+    },
+    [sim, syncAfterAction, showExportToast]
+  );
+  const handleToggleDirector = useCallback(() => {
+    const next = !inspectorConfig.directorEnabled;
+    soundEngine.playClick();
+    handleConfigChange({ directorEnabled: next });
+    showExportToast({
+      type: next ? 'success' : 'warning',
+      message: next ? 'Live Event Director diaktifkan' : 'Live Event Director dimatikan',
+    });
+  }, [inspectorConfig.directorEnabled, handleConfigChange, showExportToast]);
 
   useEffect(() => {
     return () => {
@@ -427,6 +594,91 @@ function AppContent() {
     }
   }, [sim, isExporting, showExportToast]);
 
+  // Ide #12: Manual WASD / Arrow keyboard driving controller
+  useEffect(() => {
+    if (playerVehicleId === null || activeView !== 'simulator') return;
+
+    const CONTROL_CODES = new Set([
+      'KeyW',
+      'ArrowUp',
+      'KeyS',
+      'ArrowDown',
+      'KeyA',
+      'ArrowLeft',
+      'KeyD',
+      'ArrowRight',
+      'Space',
+      'KeyH',
+    ]);
+
+    const pushInput = () => {
+      const keys = keysRef.current;
+      const throttle = keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0;
+      const brake = keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0;
+      const left = keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0;
+      const right = keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0;
+      const input: ManualInputState = {
+        throttle,
+        brake,
+        steer: right - left,
+        handbrake: keys.has('Space'),
+        horn: keys.has('KeyH'),
+      };
+      sim.setPlayerInput(input);
+    };
+
+    const isEditable = (el: HTMLElement | null) =>
+      Boolean(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'));
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditable(e.target as HTMLElement | null)) return;
+
+      if (e.code === 'Escape') {
+        e.preventDefault();
+        keysRef.current.clear();
+        sim.setPlayerInput(null);
+        sim.setPlayerVehicle(null);
+        playerVehicleIdRef.current = null;
+        setPlayerVehicleId(null);
+        followVehicleIdRef.current = null;
+        setFollowVehicleId(null);
+        soundEngine.playClick();
+        syncAfterAction();
+        return;
+      }
+
+      if (!CONTROL_CODES.has(e.code)) return;
+      e.preventDefault();
+      if (!keysRef.current.has(e.code)) {
+        keysRef.current.add(e.code);
+        pushInput();
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!keysRef.current.has(e.code)) return;
+      keysRef.current.delete(e.code);
+      pushInput();
+    };
+
+    const onBlur = () => {
+      if (keysRef.current.size === 0) return;
+      keysRef.current.clear();
+      sim.setPlayerInput({ throttle: 0, brake: 0, steer: 0, handbrake: false, horn: false });
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      keysRef.current.clear();
+    };
+  }, [playerVehicleId, activeView, sim, syncAfterAction]);
+
   useEffect(() => {
     if (activeView !== 'simulator') return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -438,6 +690,9 @@ function AppContent() {
         return;
       }
       if (e.code === 'Space') {
+        if (playerVehicleIdRef.current !== null) {
+          return;
+        }
         if (target?.closest('button, [role="tab"], a')) {
           return;
         }
@@ -483,6 +738,14 @@ function AppContent() {
     interactionTool,
     onMapAction: handleMapAction,
     showDiagnostics,
+    physicsAlphaRef,
+    vfxRef,
+    onSignalClick: handleSignalClick,
+    followVehicleId,
+    onStopFollow: handleStopFollow,
+    playerVehicleId,
+    onToggleFollowVehicle: handleToggleFollowVehicle,
+    onTogglePlayerDrive: handleTogglePlayerDrive,
   };
 
   const hasActiveHazards =
@@ -557,6 +820,12 @@ function AppContent() {
             onSelectChallenge={handleSelectChallenge}
             nearMissCount={uiSnapshot.stats.nearMissCount}
             incidentCount={uiSnapshot.stats.incidentCount}
+            signalMode={uiSnapshot.signal.mode ?? 'auto'}
+            onSetSignalMode={handleSetSignalMode}
+            activeDirectorEventLabel={uiSnapshot.stats.activeDirectorEvent?.label ?? null}
+            activeDirectorEventRemaining={uiSnapshot.stats.activeDirectorEvent?.remainingSec}
+            directorEnabled={Boolean(inspectorConfig.directorEnabled)}
+            onToggleDirector={handleToggleDirector}
           />
 
           <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-2.5">

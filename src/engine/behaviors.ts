@@ -62,6 +62,27 @@ export interface SimVehicle extends Vehicle {
   speedSamples?: number;
   frustrationAccum?: number;
   frustrationSamples?: number;
+  // 2D bicycle, friction-circle, powertrain, collision & manual-drive runtime state
+  vx?: number;
+  vy?: number;
+  angularVel?: number;
+  slipAngle?: number;
+  slipRatio?: number;
+  gLat?: number;
+  gLon?: number;
+  throttle?: number;
+  brake?: number;
+  gear?: number;
+  rpmRatio?: number;
+  shiftCooldown?: number;
+  loadFactor?: number;
+  damage?: number;
+  impactTimer?: number;
+  impactSpin?: number;
+  isPlayerControlled?: boolean;
+  trailerVx?: number;
+  trailerVy?: number;
+  trailerAngularVel?: number;
 }
 
 export function getGlobalLat(laneIndex: number, lateralOffset: number, lw: number, laneCenters?: readonly number[]): number {

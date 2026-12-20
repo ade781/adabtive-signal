@@ -20,6 +20,8 @@ import {
 import { getLoadedAsset, onAssetsLoaded, preloadSimulationAssets } from './assetLoader';
 import { drawStaticRoadLayer } from './drawStaticRoad';
 import { ARCHETYPE_COLORS, MapHudOverlay } from './MapHudOverlay';
+import { getRoadworkTaperPoints } from '../engine/sideFrictionSystem';
+import { VfxSystem } from './vfxSystem';
 import {
   CanvasViewport,
   computeViewport,
@@ -60,6 +62,22 @@ export interface IntersectionCanvasProps {
   onMapAction?: (action: MapCanvasAction) => void;
   /** Enables physics diagnostics blocker lines and selected lock tag. */
   showDiagnostics?: boolean;
+  /** Ide #5: True fixed-timestep interpolation alpha ref in [0, 1]. */
+  physicsAlphaRef?: React.MutableRefObject<number>;
+  /** Ide #10: Zero-GC VFX particle/popup/shake system ref. */
+  vfxRef?: React.MutableRefObject<VfxSystem | null>;
+  /** Ide #8: Direct click handler on traffic signal heads (shiftKey for secondary action). */
+  onSignalClick?: (armId: string, shiftKey: boolean) => void;
+  /** Ide #12: Vehicle ID locked by camera follow mode. */
+  followVehicleId?: number | null;
+  /** Ide #12: Fired when user drags canvas to release camera follow lock. */
+  onStopFollow?: () => void;
+  /** Ide #10: Player-driven vehicle ID for crisp highlight ring. */
+  playerVehicleId?: number | null;
+  /** Forwarded to MapHudOverlay to toggle camera follow mode. */
+  onToggleFollowVehicle?: (id: number | null) => void;
+  /** Forwarded to MapHudOverlay to toggle manual player drive mode. */
+  onTogglePlayerDrive?: (id: number | null) => void;
 }
 
 interface SkidSegment {
@@ -130,10 +148,14 @@ function computeSunShadow(clockHour: number, out: SunShadow): void {
 }
 
 /**
- * Ide #2: Sub-frame pose interpolation (prevX, prevY, prevHeading -> x, y, heading)
- * with shortest-angle wraparound protection and teleport guard.
+ * Ide #2 / #5: Sub-frame pose interpolation (prevX, prevY, prevHeading -> x, y, heading)
+ * with shortest-angle wraparound protection, teleport guard, and dynamic physics alpha.
  */
-function writeInterpolatedPose(v: Vehicle, out: RenderPose): void {
+function writeInterpolatedPose(
+  v: Vehicle,
+  out: RenderPose,
+  alpha = INTERP_ALPHA
+): void {
   if (
     v.prevX !== undefined &&
     v.prevY !== undefined &&
@@ -142,14 +164,15 @@ function writeInterpolatedPose(v: Vehicle, out: RenderPose): void {
     const dx = v.x - v.prevX;
     const dy = v.y - v.prevY;
     if (dx * dx + dy * dy < 16.0) {
-      out.x = v.prevX + dx * INTERP_ALPHA;
-      out.y = v.prevY + dy * INTERP_ALPHA;
+      const a = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
+      out.x = v.prevX + dx * a;
+      out.y = v.prevY + dy * a;
       if (v.prevHeading !== undefined) {
         let dH = v.heading - v.prevHeading;
         while (dH > Math.PI) dH -= Math.PI * 2;
         while (dH < -Math.PI) dH += Math.PI * 2;
         out.heading =
-          Math.abs(dH) < 1.2 ? v.prevHeading + dH * INTERP_ALPHA : v.heading;
+          Math.abs(dH) < 1.2 ? v.prevHeading + dH * a : v.heading;
       } else {
         out.heading = v.heading;
       }
@@ -244,6 +267,14 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
   interactionTool = 'select',
   onMapAction,
   showDiagnostics = false,
+  physicsAlphaRef,
+  vfxRef,
+  onSignalClick,
+  followVehicleId = null,
+  onStopFollow,
+  playerVehicleId = null,
+  onToggleFollowVehicle,
+  onTogglePlayerDrive,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -264,6 +295,10 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
   const pillPosBufRef = useRef<Float32Array>(new Float32Array(512));
   const pendingPanRef = useRef<{ x: number; y: number } | null>(null);
   const panRafRef = useRef<number | null>(null);
+  const staticPanRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const lastFrameMsRef = useRef<number>(0);
+  const lastSmokeEmitRef = useRef<number>(0);
+  const lastExhaustEmitRef = useRef<number>(0);
 
   // Zero-GC reusable scratch objects & skid-mark ring buffer (Ide #2, #12)
   const poseScratchRef = useRef<RenderPose>({ x: 0, y: 0, heading: 0 });
@@ -491,9 +526,10 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
       if (!drag.active || drag.pointerId !== e.pointerId) return;
       const dx = e.clientX - drag.startX;
       const dy = e.clientY - drag.startY;
-      if (!drag.moved && Math.hypot(dx, dy) >= 5) {
+      if (!drag.moved && Math.hypot(dx, dy) > 4) {
         drag.moved = true;
         setIsDragging(true);
+        onStopFollow?.();
       }
       if (drag.moved) {
         const curSize = sizeRef.current;
@@ -507,7 +543,7 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         schedulePanUpdate(bounded);
       }
     },
-    [schedulePanUpdate]
+    [schedulePanUpdate, onStopFollow]
   );
 
   const sigPositions = useMemo<{ armId: string; x: number; y: number; outY: number }[]>(() => {
@@ -546,6 +582,35 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         const rect = e.currentTarget.getBoundingClientRect();
         const sx = e.clientX - rect.left;
         const sy = e.clientY - rect.top;
+
+        // Ide #8: Direct click on a traffic signal head (works in 'select' and 'signal' tools)
+        if ((interactionTool === 'select' || interactionTool === 'signal') && onSignalClick) {
+          const curSize = sizeRef.current;
+          const curPan = panRef.current;
+          const vp = computeViewport(
+            curSize.width,
+            curSize.height,
+            totalExtentRef.current,
+            zoomRef.current,
+            curPan.x,
+            curPan.y
+          );
+          const wPt = screenToWorld(vp, sx, sy);
+          let bestArmId: string | undefined;
+          let bestDist = interactionTool === 'signal' ? 9.0 : 5.5;
+          for (let i = 0; i < sigPositions.length; i++) {
+            const sp = sigPositions[i];
+            const d = Math.hypot(wPt.x - sp.x, wPt.y - sp.y);
+            if (d <= bestDist) {
+              bestDist = d;
+              bestArmId = sp.armId;
+            }
+          }
+          if (bestArmId !== undefined) {
+            onSignalClick(bestArmId, e.shiftKey);
+            return;
+          }
+        }
 
         if (interactionTool && interactionTool !== 'select' && onMapAction) {
           const curSize = sizeRef.current;
@@ -594,7 +659,7 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         }
       }
     },
-    [hitTestVehicle, onSelectVehicle, interactionTool, onMapAction, sigPositions]
+    [hitTestVehicle, onSelectVehicle, interactionTool, onMapAction, onSignalClick, sigPositions]
   );
 
   useLayoutEffect(() => {
@@ -635,6 +700,8 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         pan.x,
         pan.y
       );
+      staticPanRef.current.x = pan.x;
+      staticPanRef.current.y = pan.y;
     }
     drawFrameRef.current();
   }, [
@@ -671,20 +738,81 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const rawDt = lastFrameMsRef.current > 0 ? (nowMs - lastFrameMsRef.current) * 0.001 : 0.016;
+    lastFrameMsRef.current = nowMs;
+    const frameDt = Math.max(0, Math.min(0.05, Number.isFinite(rawDt) ? rawDt : 0.016));
+
+    // Ide #5: True physics interpolation alpha (clamped [0, 1])
+    const rawAlpha = physicsAlphaRef?.current ?? INTERP_ALPHA;
+    const interpAlpha = rawAlpha < 0 ? 0 : rawAlpha > 1 ? 1 : Number.isFinite(rawAlpha) ? rawAlpha : INTERP_ALPHA;
+
     const { width, height, dpr } = size;
-    ctx.save();
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (staticCanvasRef.current) {
-      ctx.drawImage(staticCanvasRef.current, 0, 0);
-    }
-    ctx.scale(dpr, dpr);
-
-    const vp = computeViewport(width, height, totalExtent, zoom, pan.x, pan.y);
-    const { cx, cy, pxPerMeter } = vp;
-
     const snap = snapshotRef.current;
     const { signal, vehicles, stats } = snap;
     const simTime = stats.simTime;
+
+    // Ide #10: Step VFX particle/popup/shake system once per frame
+    const vfx = vfxRef?.current ?? null;
+    if (vfx) {
+      vfx.step(frameDt);
+    }
+    const shake = vfx ? vfx.getShakeOffset() : { x: 0, y: 0 };
+
+    // Ide #12: Smooth camera follow mode (exponential lerp toward followed vehicle)
+    let curPanX = panRef.current.x;
+    let curPanY = panRef.current.y;
+    const baseVp = computeViewport(width, height, totalExtent, zoom, curPanX, curPanY);
+    if (followVehicleId !== null && !dragRef.current.active) {
+      for (let i = 0; i < vehicles.length; i++) {
+        const v = vehicles[i];
+        if (v.id === followVehicleId) {
+          const fPose = poseScratchRef.current;
+          writeInterpolatedPose(v, fPose, interpAlpha);
+          const bounded = clampPan(
+            -fPose.x * baseVp.pxPerMeter,
+            -fPose.y * baseVp.pxPerMeter,
+            width,
+            height,
+            zoom
+          );
+          const lerp = frameDt > 0 ? 1 - Math.exp(-6.5 * frameDt) : 1;
+          const nextPanX = curPanX + (bounded.x - curPanX) * lerp;
+          const nextPanY = curPanY + (bounded.y - curPanY) * lerp;
+          curPanX = nextPanX;
+          curPanY = nextPanY;
+          panRef.current = { x: nextPanX, y: nextPanY };
+          if (
+            Math.abs(nextPanX - staticPanRef.current.x) > 0.75 ||
+            Math.abs(nextPanY - staticPanRef.current.y) > 0.75
+          ) {
+            schedulePanUpdate({ x: nextPanX, y: nextPanY });
+          }
+          break;
+        }
+      }
+    }
+
+    const vp = computeViewport(width, height, totalExtent, zoom, curPanX, curPanY);
+    const { cx, cy, pxPerMeter } = vp;
+    const shakePxX = shake.x * pxPerMeter;
+    const shakePxY = shake.y * pxPerMeter;
+
+    ctx.save();
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (staticCanvasRef.current) {
+      const staticShiftX = (curPanX - staticPanRef.current.x + shakePxX) * dpr;
+      const staticShiftY = (curPanY - staticPanRef.current.y + shakePxY) * dpr;
+      if (Math.abs(staticShiftX) > 0.1 || Math.abs(staticShiftY) > 0.1) {
+        ctx.fillStyle = '#EDF2E7';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(staticCanvasRef.current, staticShiftX, staticShiftY);
+      } else {
+        ctx.drawImage(staticCanvasRef.current, 0, 0);
+      }
+    }
+    ctx.scale(dpr, dpr);
+
     const blinkOn = Math.floor(simTime * 2.5) % 2 === 0;
     const pulseWave = 0.5 + 0.5 * Math.sin(simTime * 6.0);
     const env = stats.environment;
@@ -708,7 +836,15 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
       }
       skidCursorRef.current = 0;
       lastSkidSampleRef.current = -1;
+      lastSmokeEmitRef.current = 0;
+      lastExhaustEmitRef.current = 0;
     }
+
+    // Ide #10: Lightweight tire smoke & heavy truck exhaust emission (rate-limited, zero-GC)
+    const emitSmokeNow = vfx !== null && running && simTime - lastSmokeEmitRef.current >= 0.065;
+    const emitExhaustNow = vfx !== null && running && simTime - lastExhaustEmitRef.current >= 0.22;
+    if (emitSmokeNow) lastSmokeEmitRef.current = simTime;
+    if (emitExhaustNow) lastExhaustEmitRef.current = simTime;
 
     // Record skid streaks periodically when hard braking or involved in incident
     if (simTime - lastSkidSampleRef.current >= SKID_SAMPLE_INTERVAL_SEC) {
@@ -775,13 +911,21 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
 
     // ================= WORLD SPACE PASS =================
     ctx.save();
-    ctx.translate(cx, cy);
+    ctx.translate(cx + shakePxX, cy + shakePxY);
     ctx.scale(pxPerMeter, pxPerMeter);
 
     // 1. Ide #14: Geospatial Driver Friction Heatmap (on road layer, below vehicles)
     if (resolvedLayers.frictionHeatmap && snap.frictionGrid) {
       drawFrictionHeatmap(ctx, snap.frictionGrid, focusedArchetype);
     }
+
+    // 1a. Ide #8: Inductive Detector Loops on every approach arm asphalt
+    drawInductiveDetectorLoops(
+      ctx,
+      compiledTopology,
+      signal.detectorLoops,
+      pulseWave
+    );
 
     // 1b. Ide #12: Fading tire skid marks on asphalt (below vehicles)
     drawSkidMarks(ctx, skidBuf, simTime);
@@ -799,10 +943,51 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
     // 2. Vehicles + Sun Shadow + Articulated Trailer + Rain Spray + Lights/Strobes + Tactical Cues
     for (let i = 0; i < vehicles.length; i++) {
       const v = vehicles[i];
-      writeInterpolatedPose(v, pose);
+      writeInterpolatedPose(v, pose, interpAlpha);
       const isSelected = selectedVehicleId !== null && v.id === selectedVehicleId;
+      const isPlayer =
+        Boolean(v.isPlayerControlled) ||
+        (playerVehicleId !== null && v.id === playerVehicleId);
       const dimmed =
-        focusedArchetype !== null && v.archetype !== focusedArchetype && !isSelected;
+        focusedArchetype !== null &&
+        v.archetype !== focusedArchetype &&
+        !isSelected &&
+        !isPlayer;
+
+      // Ide #10: Emit lightweight tire smoke on hard braking / high slip & heavy exhaust
+      if (vfx) {
+        if (emitSmokeNow && v.speed > 3.0 && ((v.slipRatio ?? 0) > 0.35 || v.brakingHard)) {
+          const cosH = Math.cos(pose.heading);
+          const sinH = Math.sin(pose.heading);
+          const rx = pose.x - cosH * (v.length * 0.38);
+          const ry = pose.y - sinH * (v.length * 0.38);
+          vfx.spawnParticle(
+            'smoke',
+            rx,
+            ry,
+            -cosH * 0.8 + (Math.sin(simTime * 19 + v.id) * 0.55),
+            -sinH * 0.8 + (Math.cos(simTime * 17 + v.id) * 0.55),
+            v.vClass === 'motor' ? 0.2 : 0.3,
+            0.48,
+            '#CBD5E1'
+          );
+        } else if (emitExhaustNow && v.vClass === 'heavy' && v.speed > 1.2) {
+          const cosH = Math.cos(pose.heading);
+          const sinH = Math.sin(pose.heading);
+          const rx = pose.x - cosH * (v.length * 0.46) - sinH * (v.width * 0.26);
+          const ry = pose.y - sinH * (v.length * 0.46) + cosH * (v.width * 0.26);
+          vfx.spawnParticle(
+            'smoke',
+            rx,
+            ry,
+            -cosH * 0.65,
+            -sinH * 0.65,
+            0.24,
+            0.65,
+            '#94A3B8'
+          );
+        }
+      }
 
       if (rainSprayActive && v.speed > 3.5) {
         drawRainTireSpray(ctx, v, pose, simTime, rainIntensity, dimmed);
@@ -818,7 +1003,8 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         headlightsOn,
         pulseWave,
         resolvedLayers,
-        dimmed
+        dimmed,
+        isPlayer
       );
     }
 
@@ -832,6 +1018,11 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
       drawIncidentSmokePlumes(ctx, snap.incidents, simTime);
     }
 
+    // 2d. Ide #10: World-space VFX particles (smoke, spray, sparks, debris, shockwave rings)
+    if (vfx) {
+      vfx.drawWorldVfx(ctx);
+    }
+
     // 3. Ide #9, #10, #11: Pairwise Social Interaction Vectors Layer
     if (resolvedLayers.socialVectors) {
       drawSocialInteractionVectors(
@@ -842,7 +1033,8 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         focusedArchetype,
         selectedVehicleId,
         pose,
-        targetPose
+        targetPose,
+        interpAlpha
       );
     }
 
@@ -854,7 +1046,8 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         vMap,
         selectedVehicleId,
         pose,
-        targetPose
+        targetPose,
+        interpAlpha
       );
     }
 
@@ -864,20 +1057,30 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
       const sel = vMap.get(selectedVehicleId);
       if (sel) {
         selectedVehicleForHud = sel;
-        drawSelectedVehicleReticleAndLinks(ctx, sel, vMap, pulseWave, pose, targetPose);
+        drawSelectedVehicleReticleAndLinks(
+          ctx,
+          sel,
+          vMap,
+          pulseWave,
+          pose,
+          targetPose,
+          interpAlpha
+        );
       }
     }
 
-    // 5. Traffic Signals (all arms + optional Protected Right-Turn arrows)
+    // 5. Traffic Signals (all arms + optional Protected Right-Turn arrows + Countdown Progress Ring)
     const armColors: Record<string, SignalColor> = signal.multiPhase?.armColors ?? signal.armLights;
     const arrowColors: Record<string, SignalColor | undefined> =
       signal.multiPhase?.armRightArrowColors ?? {};
+    const sigMode = signal.mode ?? 'auto';
 
     for (let i = 0; i < sigPositions.length; i++) {
       const sp = sigPositions[i];
       const color: SignalColor = armColors[sp.armId] ?? 'red';
       const rightArrowColor = arrowColors[sp.armId];
       const img = getLoadedAsset(SIGNAL_IMG[color]);
+      const isHeldArm = sigMode === 'hold' && signal.holdArmId === sp.armId;
 
       if (interactionTool === 'signal') {
         ctx.beginPath();
@@ -889,9 +1092,59 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         ctx.setLineDash([]);
       }
 
+      // Ide #8: Crisp countdown progress ring around signal head
+      const ringR = rightArrowColor ? 3.55 : 2.9;
+      const ringCx = rightArrowColor ? sp.x + 1.0 : sp.x;
+      ctx.beginPath();
+      ctx.arc(ringCx, sp.y, ringR, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.16)';
+      ctx.lineWidth = 0.34;
+      ctx.stroke();
+
+      if (isHeldArm) {
+        ctx.beginPath();
+        ctx.arc(ringCx, sp.y, ringR, 0, Math.PI * 2);
+        ctx.strokeStyle = '#10B981';
+        ctx.lineWidth = 0.4;
+        ctx.stroke();
+      } else if (sigMode === 'flash-yellow') {
+        ctx.beginPath();
+        ctx.arc(ringCx, sp.y, ringR, 0, Math.PI * 2);
+        ctx.strokeStyle = blinkOn ? '#F59E0B' : 'rgba(245, 158, 11, 0.25)';
+        ctx.lineWidth = 0.4;
+        ctx.stroke();
+      } else if (sigMode === 'all-red') {
+        ctx.beginPath();
+        ctx.arc(ringCx, sp.y, ringR, 0, Math.PI * 2);
+        ctx.strokeStyle = '#F43F5E';
+        ctx.lineWidth = 0.4;
+        ctx.stroke();
+      } else if (color !== 'red' || sp.armId === signal.activeArm) {
+        let estTotal = Math.max(0.5, signal.phaseElapsed + signal.phaseRemaining);
+        if (color === 'green') {
+          const armGreen =
+            config.armGreenDurations && sp.armId in config.armGreenDurations
+              ? config.armGreenDurations[sp.armId as keyof NonNullable<SimConfig['armGreenDurations']>]
+              : config.greenDuration;
+          estTotal = Math.max(estTotal, armGreen || 1);
+        } else if (color === 'yellow') {
+          estTotal = Math.max(0.5, config.yellowDuration || estTotal);
+        } else {
+          estTotal = Math.max(0.5, config.allRedDuration || estTotal);
+        }
+        const frac = Math.max(0, Math.min(1, signal.phaseRemaining / estTotal));
+        ctx.beginPath();
+        ctx.arc(ringCx, sp.y, ringR, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
+        ctx.strokeStyle = SIGNAL_COLORS[color];
+        ctx.lineWidth = 0.4;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+        ctx.lineCap = 'butt';
+      }
+
       ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-      ctx.strokeStyle = '#CBD5E1';
-      ctx.lineWidth = 0.22;
+      ctx.strokeStyle = isHeldArm ? '#10B981' : '#CBD5E1';
+      ctx.lineWidth = isHeldArm ? 0.3 : 0.22;
       ctx.beginPath();
       ctx.roundRect(sp.x - 1.6, sp.y - 3.0, rightArrowColor ? 5.2 : 3.2, 6.0, 0.6);
       ctx.fill();
@@ -953,42 +1206,103 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
       ctx.restore();
     }
 
+    // Shared shaken viewport so screen-space pills, lock tags, and popups stay locked to vehicles during micro-shake
+    const shakeVp: CanvasViewport =
+      shakePxX !== 0 || shakePxY !== 0
+        ? {
+            width: vp.width,
+            height: vp.height,
+            cx: vp.cx + shakePxX,
+            cy: vp.cy + shakePxY,
+            pxPerMeter: vp.pxPerMeter,
+            zoom: vp.zoom,
+            panX: vp.panX + shakePxX,
+            panY: vp.panY + shakePxY,
+          }
+        : vp;
+
     // Ide #2: Zoom-Adaptive Screen-Space Archetype Micro-Pills (replaces illegible 0.9px world text)
     if (resolvedLayers.identity) {
       drawScreenSpaceArchetypePills(
         ctx,
-        vp,
+        shakeVp,
         vehicles,
         focusedArchetype,
         selectedVehicleId,
         pillPosBufRef.current,
-        pose
+        pose,
+        interpAlpha
       );
     }
 
     // Ide #12: Tiny crisp diagnostics lock tag near selected vehicle
     if (showDiagnostics && selectedVehicleForHud) {
-      drawSelectedLockTag(ctx, vp, selectedVehicleForHud, pose);
+      drawSelectedLockTag(ctx, shakeVp, selectedVehicleForHud, pose, interpAlpha);
     }
 
-    // Countdown pills on all currently-green/yellow arms
+    // Ide #10: Floating world-anchored VFX popups in crisp screen space
+    if (vfx) {
+      vfx.drawPopups(ctx, shakeVp);
+    }
+
+    // Signal mode micro-badges ('HOLD' / 'ALL-RED' / 'FLASH')
+    if (sigMode !== 'auto') {
+      ctx.font = '700 9.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let i = 0; i < sigPositions.length; i++) {
+        const sp = sigPositions[i];
+        let badgeText = '';
+        let badgeColor = '#F59E0B';
+        if (sigMode === 'hold' && signal.holdArmId === sp.armId) {
+          badgeText = 'HOLD';
+          badgeColor = '#10B981';
+        } else if (sigMode === 'all-red') {
+          badgeText = 'STOP';
+          badgeColor = '#F43F5E';
+        } else if (sigMode === 'flash-yellow') {
+          badgeText = 'FLASH';
+          badgeColor = '#F59E0B';
+        }
+        if (!badgeText) continue;
+        const bx = cx + shakePxX + sp.x * pxPerMeter;
+        const by =
+          sp.outY < 0
+            ? cy + shakePxY + sp.y * pxPerMeter - Math.max(18, 4.0 * pxPerMeter)
+            : cy + shakePxY + sp.y * pxPerMeter + Math.max(16, 3.8 * pxPerMeter);
+        const bw = ctx.measureText(badgeText).width + 10;
+        ctx.fillStyle = '#0F172A';
+        ctx.strokeStyle = badgeColor;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.roundRect(bx - bw * 0.5, by - 8, bw, 16, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = badgeColor;
+        ctx.fillText(badgeText, bx, by + 0.5);
+      }
+    }
+
+    // Countdown pills on all currently-green/yellow arms (when auto)
     const activeArmIds = sigPositions.filter((sp) => {
       const c = armColors[sp.armId] ?? 'red';
       const rc = arrowColors[sp.armId];
       return c !== 'red' || (rc !== undefined && rc !== 'red');
     });
     const badgeTargets =
-      activeArmIds.length > 0
-        ? activeArmIds
-        : sigPositions.filter((sp) => sp.armId === signal.activeArm).slice(0, 1);
+      sigMode !== 'auto'
+        ? []
+        : activeArmIds.length > 0
+          ? activeArmIds
+          : sigPositions.filter((sp) => sp.armId === signal.activeArm).slice(0, 1);
 
     for (let i = 0; i < badgeTargets.length; i++) {
       const activeSig = badgeTargets[i];
-      const sx = cx + activeSig.x * pxPerMeter;
+      const sx = cx + shakePxX + activeSig.x * pxPerMeter;
       const sy =
         activeSig.outY < 0
-          ? cy + activeSig.y * pxPerMeter - Math.max(18, 4.0 * pxPerMeter)
-          : cy + activeSig.y * pxPerMeter + Math.max(16, 3.8 * pxPerMeter);
+          ? cy + shakePxY + activeSig.y * pxPerMeter - Math.max(18, 4.0 * pxPerMeter)
+          : cy + shakePxY + activeSig.y * pxPerMeter + Math.max(16, 3.8 * pxPerMeter);
       const label = `${Math.ceil(Math.max(0, signal.phaseRemaining))}s`;
       ctx.font = '700 11px "JetBrains Mono", monospace';
       const tw = ctx.measureText(label).width + 10;
@@ -1048,6 +1362,17 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
     selectedVehicleId,
     showDiagnostics,
     interactionTool,
+    compiledTopology,
+    config.greenDuration,
+    config.armGreenDurations,
+    config.yellowDuration,
+    config.allRedDuration,
+    physicsAlphaRef,
+    vfxRef,
+    followVehicleId,
+    playerVehicleId,
+    running,
+    schedulePanUpdate,
   ]);
 
   const drawFrameRef = useRef(drawFrame);
@@ -1134,6 +1459,10 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         resetViewLabel={`${Math.round(zoom * 100)}%`}
         onResetView={handleResetView}
         showDiagnostics={showDiagnostics}
+        followVehicleId={followVehicleId}
+        onToggleFollowVehicle={onToggleFollowVehicle}
+        playerVehicleId={playerVehicleId}
+        onTogglePlayerDrive={onTogglePlayerDrive}
       />
     </div>
   );
@@ -1283,6 +1612,99 @@ function drawRainTireSpray(
 }
 
 /**
+ * Ide #8: Inductive Detector Loops on every approach arm asphalt.
+ * Near loop: 0..8m upstream of stop line; Far loop: 25..40m upstream of stop line.
+ * Pulses emerald/cyan when vehicle presence activates the loop.
+ */
+function drawInductiveDetectorLoops(
+  ctx: CanvasRenderingContext2D,
+  compiledTopology: CompiledTopology,
+  detectorLoops: SimSnapshot['signal']['detectorLoops'],
+  pulseWave: number
+): void {
+  const armOrder = compiledTopology.armOrder;
+  for (let i = 0; i < armOrder.length; i++) {
+    const armId = armOrder[i];
+    const arm = compiledTopology.armsById[armId];
+    if (!arm) continue;
+
+    const state = detectorLoops?.[armId];
+    const nearActive = Boolean(state?.near);
+    const farActive = Boolean(state?.far);
+    const occupancy = Math.max(0, Math.min(1, state?.occupancy ?? 0));
+
+    const latCenter = arm.halfMedian + arm.inWidth * 0.5;
+    const loopWidth = Math.max(1.8, arm.inWidth - 0.5);
+    const rot = Math.atan2(arm.inDir.y, arm.inDir.x) + Math.PI / 2;
+
+    // Helper to draw a single recessed / glowing inductive loop rectangle
+    const drawLoop = (
+      distStart: number,
+      distEnd: number,
+      active: boolean,
+      activeRgb: string,
+      activeHex: string,
+      showOccBar: boolean
+    ) => {
+      if (distEnd <= distStart + 1.0 || arm.def.length < distStart + 2.0) return;
+      const clampedEnd = Math.min(distEnd, arm.def.length - 1.5);
+      const len = clampedEnd - distStart;
+      if (len < 1.5) return;
+      const distMid = distStart + len * 0.5;
+      const alongOut = arm.setback + distMid;
+      const wx = arm.outDir.x * alongOut + arm.inLeftNormal.x * latCenter;
+      const wy = arm.outDir.y * alongOut + arm.inLeftNormal.y * latCenter;
+      const hw = loopWidth * 0.5;
+      const hl = len * 0.5;
+
+      ctx.save();
+      ctx.translate(wx, wy);
+      ctx.rotate(rot);
+
+      if (active) {
+        ctx.fillStyle = `rgba(${activeRgb}, ${(0.12 + 0.14 * pulseWave).toFixed(3)})`;
+        ctx.strokeStyle = activeHex;
+        ctx.lineWidth = 0.22;
+      } else {
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.05)';
+        ctx.strokeStyle = 'rgba(100, 116, 139, 0.34)';
+        ctx.lineWidth = 0.12;
+      }
+
+      ctx.beginPath();
+      ctx.roundRect(-hw, -hl, loopWidth, len, 0.35);
+      ctx.fill();
+      ctx.stroke();
+
+      // Inner wire coil echo
+      ctx.strokeStyle = active
+        ? `rgba(${activeRgb}, ${(0.45 + 0.35 * pulseWave).toFixed(3)})`
+        : 'rgba(100, 116, 139, 0.2)';
+      ctx.lineWidth = 0.08;
+      ctx.setLineDash([0.55, 0.35]);
+      ctx.beginPath();
+      ctx.roundRect(-hw + 0.35, -hl + 0.35, Math.max(0.6, loopWidth - 0.7), Math.max(0.6, len - 0.7), 0.2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Tiny occupancy micro-bar on curb edge of near loop
+      if (showOccBar && occupancy > 0.04) {
+        const barH = len * occupancy;
+        ctx.fillStyle = activeHex;
+        ctx.fillRect(hw + 0.14, hl - barH, 0.22, barH);
+      }
+
+      ctx.restore();
+    };
+
+    // Near loop: 0..8m upstream of stop line (emerald)
+    drawLoop(0.3, 7.7, nearActive, '16, 185, 129', '#10B981', true);
+    // Far loop: 25..40m upstream of stop line (cyan)
+    drawLoop(25.0, 40.0, farActive, '6, 182, 212', '#06B6D4', false);
+  }
+}
+
+/**
  * Ide #7: Side Friction Zones — angkot ngetem stops, parked cars, and roadwork barricades.
  */
 function drawSideFrictionZones(
@@ -1296,21 +1718,69 @@ function drawSideFrictionZones(
     const hw = Math.max(0.9, z.width * 0.5);
     const hl = Math.max(1.5, z.length * 0.5);
 
+    // Ide #7: Render roadwork diagonal cone taper in world space
+    if (z.kind === 'roadwork') {
+      const taperPts = getRoadworkTaperPoints(z);
+      if (taperPts.length >= 2) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(234, 88, 12, 0.72)';
+        ctx.lineWidth = 0.15;
+        ctx.setLineDash([0.45, 0.32]);
+        ctx.beginPath();
+        ctx.moveTo(taperPts[0].x, taperPts[0].y);
+        for (let k = 1; k < taperPts.length; k++) {
+          ctx.lineTo(taperPts[k].x, taperPts[k].y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        for (let k = 0; k < taperPts.length; k++) {
+          const pt = taperPts[k];
+          ctx.fillStyle = '#F97316';
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 0.28, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 0.12, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
     ctx.save();
     ctx.translate(z.x, z.y);
     ctx.rotate(z.heading + Math.PI / 2);
 
     if (z.kind === 'angkot-stop') {
-      // Amber-dashed curb bay
-      ctx.fillStyle = 'rgba(245, 158, 11, 0.14)';
-      ctx.strokeStyle = '#F59E0B';
-      ctx.lineWidth = 0.16;
+      const isBoarding = z.phase === 'boarding';
+      const showHazard = z.hazardBlink !== undefined ? z.hazardBlink : blinkOn;
+
+      // Amber-dashed curb bay (intensified during boarding)
+      ctx.fillStyle = isBoarding ? 'rgba(245, 158, 11, 0.24)' : 'rgba(245, 158, 11, 0.14)';
+      ctx.strokeStyle = isBoarding ? '#D97706' : '#F59E0B';
+      ctx.lineWidth = isBoarding ? 0.22 : 0.16;
       ctx.setLineDash([0.55, 0.35]);
       ctx.beginPath();
       ctx.roundRect(-hw - 0.3, -hl - 0.35, z.width + 0.6, z.length + 0.7, 0.4);
       ctx.fill();
       ctx.stroke();
       ctx.setLineDash([]);
+
+      // Subtle boarding passenger dots along curb side
+      if (isBoarding) {
+        const curbX = -hw - 0.45;
+        ctx.fillStyle = '#FEF3C7';
+        ctx.strokeStyle = '#92400E';
+        ctx.lineWidth = 0.06;
+        for (let p = -1; p <= 1; p++) {
+          ctx.beginPath();
+          ctx.arc(curbX, p * 0.75, 0.17, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
 
       // Shadow
       ctx.fillStyle = `rgba(15, 23, 42, ${sunShadow.alpha.toFixed(2)})`;
@@ -1335,14 +1805,22 @@ function drawSideFrictionZones(
       ctx.fillStyle = '#0F172A';
       ctx.fillRect(-hw * 0.56, -hl * 0.68, hw * 1.12, hl * 0.18);
 
-      // Dual hazard flash
-      if (blinkOn) {
+      // Pulsing amber corner hazard lights driven by z.hazardBlink
+      if (showHazard) {
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.34)';
+        ctx.beginPath();
+        ctx.arc(-hw * 0.62, -hl * 0.76, 0.42, 0, Math.PI * 2);
+        ctx.arc(hw * 0.62, -hl * 0.76, 0.42, 0, Math.PI * 2);
+        ctx.arc(-hw * 0.62, hl * 0.76, 0.42, 0, Math.PI * 2);
+        ctx.arc(hw * 0.62, hl * 0.76, 0.42, 0, Math.PI * 2);
+        ctx.fill();
+
         ctx.fillStyle = '#F59E0B';
         ctx.beginPath();
-        ctx.arc(-hw * 0.62, -hl * 0.76, 0.16, 0, Math.PI * 2);
-        ctx.arc(hw * 0.62, -hl * 0.76, 0.16, 0, Math.PI * 2);
-        ctx.arc(-hw * 0.62, hl * 0.76, 0.16, 0, Math.PI * 2);
-        ctx.arc(hw * 0.62, hl * 0.76, 0.16, 0, Math.PI * 2);
+        ctx.arc(-hw * 0.62, -hl * 0.76, 0.18, 0, Math.PI * 2);
+        ctx.arc(hw * 0.62, -hl * 0.76, 0.18, 0, Math.PI * 2);
+        ctx.arc(-hw * 0.62, hl * 0.76, 0.18, 0, Math.PI * 2);
+        ctx.arc(hw * 0.62, hl * 0.76, 0.18, 0, Math.PI * 2);
         ctx.fill();
       }
     } else if (z.kind === 'parked') {
@@ -1441,7 +1919,7 @@ function drawSideFrictionZones(
     }
     ctx.restore();
 
-    // Upright compact label for roadwork / angkot-stop
+    // Upright compact label for roadwork + GO/STOP flagman badge
     if (z.kind === 'roadwork') {
       const label = z.label || 'Galian Jalan';
       ctx.save();
@@ -1455,6 +1933,29 @@ function drawSideFrictionZones(
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(label, z.x, z.y + 0.02);
+
+      // Small circular GO / STOP flagman indicator next to roadwork zone
+      if (z.flagmanState) {
+        const isGo = z.flagmanState === 'go';
+        const fx = Math.cos(z.heading);
+        const fy = Math.sin(z.heading);
+        const lx = fy;
+        const ly = -fx;
+        const flagX = z.x - fx * (hl + 0.85) - lx * (hw + 0.65);
+        const flagY = z.y - fy * (hl + 0.85) - ly * (hw + 0.65);
+
+        ctx.fillStyle = isGo ? '#10B981' : '#F43F5E';
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 0.14;
+        ctx.beginPath();
+        ctx.arc(flagX, flagY, 0.78, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = '800 0.52px "JetBrains Mono", monospace';
+        ctx.fillText(isGo ? 'GO' : 'STOP', flagX, flagY + 0.03);
+      }
       ctx.restore();
     }
   }
@@ -1612,7 +2113,8 @@ function drawDiagnosticsBlockerLines(
   vMap: Map<number, Vehicle>,
   selectedVehicleId: number | null,
   pose: RenderPose,
-  targetPose: RenderPose
+  targetPose: RenderPose,
+  interpAlpha: number
 ): void {
   ctx.save();
   for (let i = 0; i < vehicles.length; i++) {
@@ -1623,8 +2125,8 @@ function drawDiagnosticsBlockerLines(
     const blocker = vMap.get(v.blockerId);
     if (!blocker || blocker.id === v.id) continue;
 
-    writeInterpolatedPose(v, pose);
-    writeInterpolatedPose(blocker, targetPose);
+    writeInterpolatedPose(v, pose, interpAlpha);
+    writeInterpolatedPose(blocker, targetPose, interpAlpha);
     const dx = targetPose.x - pose.x;
     const dy = targetPose.y - pose.y;
     const dist = Math.hypot(dx, dy);
@@ -1654,11 +2156,12 @@ function drawSelectedLockTag(
   ctx: CanvasRenderingContext2D,
   vp: CanvasViewport,
   sel: Vehicle,
-  pose: RenderPose
+  pose: RenderPose,
+  interpAlpha: number
 ): void {
   const hasLock = Boolean(sel.lockReason) || sel.blockerId !== undefined;
   if (!hasLock) return;
-  writeInterpolatedPose(sel, pose);
+  writeInterpolatedPose(sel, pose, interpAlpha);
   const pt = worldToScreen(vp, pose.x, pose.y);
   const parts: string[] = [];
   if (sel.lockReason) parts.push(sel.lockReason);
@@ -1702,10 +2205,30 @@ function drawVehicle(
   headlightsOn: boolean,
   pulseWave: number,
   layers: MapOverlayLayers,
-  dimmed: boolean
+  dimmed: boolean,
+  isPlayer = false
 ): void {
   const halfW = v.width * 0.5;
   const halfL = v.length * 0.5;
+
+  // 0a-player. Ide #10: Crisp emerald/cyan highlight ring for player-controlled vehicle
+  if (isPlayer) {
+    const pr = Math.max(halfW, halfL) + 0.85 + pulseWave * 0.35;
+    ctx.save();
+    ctx.translate(pose.x, pose.y);
+    ctx.strokeStyle = 'rgba(16, 185, 129, 0.92)';
+    ctx.lineWidth = 0.28;
+    ctx.beginPath();
+    ctx.arc(0, 0, pr, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = `rgba(6, 182, 212, ${(0.45 + 0.38 * pulseWave).toFixed(2)})`;
+    ctx.lineWidth = 0.16;
+    ctx.beginPath();
+    ctx.arc(0, 0, pr + 0.45, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
 
   // 0a. Ide #5: Articulated heavy trailer & dark hitch coupler (drawn in world space below cab)
   if (
@@ -2298,13 +2821,14 @@ function drawSocialInteractionVectors(
   focusedArchetype: DriverArchetype | null,
   selectedVehicleId: number | null,
   pose: RenderPose,
-  targetPose: RenderPose
+  targetPose: RenderPose,
+  interpAlpha: number
 ): void {
   for (let i = 0; i < vehicles.length; i++) {
     const v = vehicles[i];
     const isSelected = selectedVehicleId !== null && v.id === selectedVehicleId;
     const dimmed = focusedArchetype !== null && v.archetype !== focusedArchetype && !isSelected;
-    writeInterpolatedPose(v, pose);
+    writeInterpolatedPose(v, pose, interpAlpha);
 
     // Ide #9: Tailgate Pressure (> 0.55) behind pressured vehicle
     const tg = v.tailgatePressure ?? 0;
@@ -2351,7 +2875,7 @@ function drawSocialInteractionVectors(
           target.handshakePartnerId === v.id &&
           v.id > target.id;
         if (!isMutualDup) {
-          writeInterpolatedPose(target, targetPose);
+          writeInterpolatedPose(target, targetPose, interpAlpha);
           const dx = targetPose.x - pose.x;
           const dy = targetPose.y - pose.y;
           const dist = Math.hypot(dx, dy);
@@ -2427,9 +2951,10 @@ function drawSelectedVehicleReticleAndLinks(
   vMap: Map<number, Vehicle>,
   pulseWave: number,
   pose: RenderPose,
-  targetPose: RenderPose
+  targetPose: RenderPose,
+  interpAlpha: number
 ): void {
-  writeInterpolatedPose(sel, pose);
+  writeInterpolatedPose(sel, pose, interpAlpha);
   const drawLink = (
     targetId: number | undefined,
     color: string,
@@ -2438,7 +2963,7 @@ function drawSelectedVehicleReticleAndLinks(
     if (targetId == null || targetId === sel.id) return;
     const t = vMap.get(targetId);
     if (!t) return;
-    writeInterpolatedPose(t, targetPose);
+    writeInterpolatedPose(t, targetPose, interpAlpha);
     const dx = targetPose.x - pose.x;
     const dy = targetPose.y - pose.y;
     const dist = Math.hypot(dx, dy);
@@ -2521,7 +3046,8 @@ function drawScreenSpaceArchetypePills(
   focusedArchetype: DriverArchetype | null,
   selectedVehicleId: number | null,
   posBuf: Float32Array,
-  pose: RenderPose
+  pose: RenderPose,
+  interpAlpha: number
 ): void {
   const allowAllByZoom = vp.pxPerMeter >= 5.2;
   if (!allowAllByZoom && focusedArchetype === null && selectedVehicleId === null) {
@@ -2544,7 +3070,7 @@ function drawScreenSpaceArchetypePills(
   // Draw selected vehicle first so its pill is guaranteed never to be culled by overlap
   const drawOnePill = (v: Vehicle, isSelected: boolean) => {
     if (!v.archetype) return;
-    writeInterpolatedPose(v, pose);
+    writeInterpolatedPose(v, pose, interpAlpha);
     const pt = worldToScreen(vp, pose.x, pose.y);
     if (pt.x < -30 || pt.x > vp.width + 30 || pt.y < -30 || pt.y > vp.height + 30) return;
 

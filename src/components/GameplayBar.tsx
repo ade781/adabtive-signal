@@ -7,6 +7,7 @@ import {
   MousePointer2,
   PersonStanding,
   Siren,
+  Sparkles,
   Target,
   TrafficCone,
   Trash2,
@@ -14,7 +15,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { SCENARIO_CHALLENGES } from '../engine/gameplayMetrics';
-import { GameplayMetrics, LosGrade } from '../engine/types';
+import { GameplayMetrics, LosGrade, SignalControlMode } from '../engine/types';
 
 export type MapInteractionTool = 'select' | 'roadwork' | 'emergency' | 'signal';
 
@@ -35,7 +36,24 @@ export interface GameplayBarProps {
   onSelectChallenge: (id: string | null) => void;
   nearMissCount?: number;
   incidentCount?: number;
+  signalMode?: SignalControlMode;
+  onSetSignalMode?: (mode: SignalControlMode) => void;
+  activeDirectorEventLabel?: string | null;
+  activeDirectorEventRemaining?: number;
+  directorEnabled?: boolean;
+  onToggleDirector?: () => void;
 }
+
+const SIGNAL_MODE_OPTIONS: ReadonlyArray<{
+  id: SignalControlMode;
+  label: string;
+  title: string;
+  activeCls: string;
+}> = [
+  { id: 'auto', label: 'Auto', title: 'Mode lampu adaptif / siklus normal', activeCls: 'bg-slate-900 text-white' },
+  { id: 'all-red', label: 'All-Red', title: 'Tahan semua lengan merah darurat', activeCls: 'bg-rose-600 text-white' },
+  { id: 'flash-yellow', label: 'Flash', title: 'Lampu kuning berkedip (hati-hati)', activeCls: 'bg-amber-500 text-white' },
+];
 
 const TOOL_OPTIONS: ReadonlyArray<{
   id: MapInteractionTool;
@@ -75,11 +93,20 @@ export const GameplayBar: React.FC<GameplayBarProps> = ({
   onSelectChallenge,
   nearMissCount = 0,
   incidentCount = 0,
+  signalMode = 'auto',
+  onSetSignalMode,
+  activeDirectorEventLabel = null,
+  activeDirectorEventRemaining,
+  directorEnabled = false,
+  onToggleDirector,
 }) => {
   const losGrade = gameplay?.losGrade ?? 'A';
   const score = gameplay?.overallScore ?? 0;
   const fuel = gameplay?.fuelLitersEst ?? 0;
   const co2 = gameplay?.co2KgEst ?? 0;
+  const rank = gameplay?.rank;
+  const stars = gameplay?.stars ?? 0;
+  const comboMultiplier = gameplay?.comboMultiplier ?? 1;
 
   const isChallengeActive = Boolean(activeChallengeId);
   const challengeMatches = isChallengeActive && gameplay?.challengeId === activeChallengeId;
@@ -187,6 +214,37 @@ export const GameplayBar: React.FC<GameplayBarProps> = ({
           >
             {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
           </button>
+
+          {onSetSignalMode && (
+            <>
+              <div className="h-4 w-px bg-slate-200 hidden sm:block mx-0.5" />
+              <div
+                role="group"
+                aria-label="Mode darurat lampu lalu lintas"
+                className="flex items-center bg-slate-100 p-0.5 rounded-md border border-slate-200"
+              >
+                {SIGNAL_MODE_OPTIONS.map((opt) => {
+                  const active = signalMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={active}
+                      title={opt.title}
+                      onClick={() => onSetSignalMode(opt.id)}
+                      className={`px-1.5 py-0.5 rounded text-[10.5px] font-semibold transition-colors duration-100 ${
+                        active
+                          ? `${opt.activeCls} shadow-sm`
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
         </div>
       </div>
 
@@ -205,6 +263,38 @@ export const GameplayBar: React.FC<GameplayBarProps> = ({
             </option>
           ))}
         </select>
+
+        {!isChallengeActive && onToggleDirector && (
+          <button
+            type="button"
+            aria-pressed={directorEnabled}
+            onClick={onToggleDirector}
+            title="Aktifkan/matikan Live Event Director acak di mode sandbox"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-colors duration-100 ${
+              directorEnabled
+                ? 'bg-amber-500 text-white border-amber-600'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <Sparkles className="w-3 h-3" />
+            <span>Event</span>
+          </button>
+        )}
+
+        {activeDirectorEventLabel && (
+          <span
+            title="Live Director Event sedang berlangsung"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-amber-300 bg-amber-50 text-amber-800 text-[10.5px] font-semibold animate-pulse max-w-[165px]"
+          >
+            <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0" />
+            <span className="truncate">{activeDirectorEventLabel}</span>
+            {activeDirectorEventRemaining !== undefined && (
+              <span className="font-mono tabular-nums text-amber-700 shrink-0">
+                {Math.ceil(Math.max(0, activeDirectorEventRemaining))}s
+              </span>
+            )}
+          </span>
+        )}
 
         {isChallengeActive && (
           <span
@@ -234,8 +324,26 @@ export const GameplayBar: React.FC<GameplayBarProps> = ({
           }
         >
           <span className="font-bold">LOS {losGrade}</span>
+          {rank && (
+            <>
+              <span className="opacity-50">·</span>
+              <span className="font-bold" title={`Rank ${rank}`}>
+                {rank}
+              </span>
+            </>
+          )}
+          {stars > 0 && (
+            <span className="text-amber-500 tracking-tighter" aria-label={`${stars} bintang`}>
+              {'★'.repeat(stars)}
+            </span>
+          )}
           <span className="opacity-50">·</span>
           <span>Skor {score}</span>
+          {comboMultiplier > 1 && (
+            <span className="rounded bg-indigo-600 px-1 py-0.5 text-[10px] font-bold text-white leading-none">
+              x{comboMultiplier.toFixed(1)}
+            </span>
+          )}
           <span className="opacity-50 hidden xl:inline">·</span>
           <span className="hidden xl:inline">
             {fuel.toFixed(1)}L CO2 {co2.toFixed(1)}kg
