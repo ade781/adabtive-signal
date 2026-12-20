@@ -7,7 +7,6 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules/three')) return 'three-vendor';
           if (id.includes('node_modules/xlsx')) return 'xlsx-vendor';
         },
       },

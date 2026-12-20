@@ -97,8 +97,6 @@ function formatArmLabel(
   return ARM_LABELS_SHORT[armId] ?? armId;
 }
 
-export type Camera3DPreset = 'iso' | 'top' | 'street' | 'follow';
-
 export interface MapHudOverlayProps {
   config: SimConfig;
   compiledTopology: CompiledTopology;
@@ -111,10 +109,6 @@ export interface MapHudOverlayProps {
   showResetView?: boolean;
   resetViewLabel?: string;
   onResetView?: () => void;
-  // Optional 3D camera controls
-  is3D?: boolean;
-  cameraPreset?: Camera3DPreset;
-  onSelectCameraPreset?: (preset: Camera3DPreset) => void;
 }
 
 export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
@@ -129,9 +123,6 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
   showResetView = false,
   resetViewLabel,
   onResetView,
-  is3D = false,
-  cameraPreset = 'iso',
-  onSelectCameraPreset,
 }) => {
   const phaseLabel = PHASE_PRESET_LABELS[config.signalPhasePreset ?? '4-phase-split'] ?? '4-Fase';
   const weatherMode = config.environment?.weather ?? 'clear';
@@ -185,11 +176,6 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
       {/* Top-Left Architectural Scenario HUD */}
       {showHudPill && (
         <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-white/95 px-2.5 py-1.5 shadow-sm max-w-[calc(100%-220px)]">
-          {is3D && (
-            <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
-              3D
-            </span>
-          )}
           {(config.customTopology?.name || config.scenarioName) && (
             <span className="text-[11px] font-semibold text-slate-800">
               {config.customTopology?.name || config.scenarioName}
@@ -223,37 +209,6 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
               {weatherMode === 'heavy-rain' ? 'Hujan Lebat' : 'Gerimis'}
             </span>
           )}
-        </div>
-      )}
-
-      {/* 3D Camera Presets Bar (Top-Right beside compass) */}
-      {is3D && onSelectCameraPreset && (
-        <div className="pointer-events-auto absolute top-3 right-16 z-10 flex items-center gap-0.5 rounded-lg border border-slate-200 bg-white/95 p-0.5 shadow-sm">
-          {(
-            [
-              { id: 'iso', label: 'Isometrik' },
-              { id: 'top', label: 'Atas' },
-              { id: 'street', label: 'Jalan' },
-              ...(selectedVehicleId !== null ? [{ id: 'follow' as const, label: 'Ikuti' }] : []),
-            ] as const
-          ).map((cam) => {
-            const active = cameraPreset === cam.id;
-            return (
-              <button
-                key={cam.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => onSelectCameraPreset(cam.id)}
-                className={`px-2 py-1 rounded text-[10px] font-semibold transition-colors duration-100 ${
-                  active
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                {cam.label}
-              </button>
-            );
-          })}
         </div>
       )}
 

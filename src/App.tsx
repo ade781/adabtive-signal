@@ -1,6 +1,5 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { IntersectionCanvas } from './canvas/IntersectionCanvas';
-import { GraphicsQuality3D } from './canvas/three/qualityConfig3D';
 import { QuickSidebar } from './components/QuickSidebar';
 import { SettingsPage } from './components/SettingsPage';
 import { TelemetryStrip } from './components/TelemetryStrip';
@@ -16,15 +15,11 @@ import { IntersectionTopology } from './engine/topologyTypes';
 import { DriverArchetype, MapOverlayLayers, SimConfig, SimSnapshot } from './engine/types';
 
 export type AppView = 'simulator' | 'draw' | 'settings';
-export type RenderDimension = '2d' | '3d';
 
 const UI_THROTTLE_MS = 80;
 
 const MemoTopBar = React.memo(TopBar);
 const MemoTelemetryStrip = React.memo(TelemetryStrip);
-const LazyIntersectionCanvas3D = React.lazy(() =>
-  import('./canvas/IntersectionCanvas3D').then((m) => ({ default: m.IntersectionCanvas3D }))
-);
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -71,8 +66,6 @@ interface ExportStatus {
 
 function AppContent() {
   const [activeView, setActiveView] = useState<AppView>('simulator');
-  const [renderDimension, setRenderDimension] = useState<RenderDimension>('3d');
-  const [graphicsQuality, setGraphicsQuality] = useState<GraphicsQuality3D>('balanced');
   const [drawSeedTopology, setDrawSeedTopology] = useState<IntersectionTopology>(() =>
     cloneTopology(GIWANGAN_TOPOLOGY)
   );
@@ -352,8 +345,6 @@ function AppContent() {
       <MemoTopBar
         activeView={activeView}
         onViewChange={setActiveView}
-        renderDimension={renderDimension}
-        onRenderDimensionChange={setRenderDimension}
         running={running}
         onToggleRun={handleToggleRun}
         onReset={handleReset}
@@ -386,10 +377,6 @@ function AppContent() {
           onDownloadReport={handleDownloadReport}
           isExporting={isExporting}
           stats={uiSnapshot.stats}
-          renderDimension={renderDimension}
-          onRenderDimensionChange={setRenderDimension}
-          graphicsQuality={graphicsQuality}
-          onGraphicsQualityChange={setGraphicsQuality}
           zoom={zoom}
           onZoomChange={handleZoomChange}
           onZoomReset={handleZoomReset}
@@ -406,19 +393,7 @@ function AppContent() {
         <main className="flex-1 min-h-0 p-2.5 flex flex-col gap-2.5 overflow-y-auto">
           <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-2.5">
             <div className="flex-1 min-h-[360px] min-w-0">
-              {renderDimension === '3d' ? (
-                <Suspense
-                  fallback={
-                    <div className="w-full h-full flex items-center justify-center rounded-lg border border-slate-200 bg-slate-100 text-xs font-medium text-slate-500">
-                      Memuat engine 3D...
-                    </div>
-                  }
-                >
-                  <LazyIntersectionCanvas3D {...sharedCanvasProps} graphicsQuality={graphicsQuality} />
-                </Suspense>
-              ) : (
-                <IntersectionCanvas {...sharedCanvasProps} />
-              )}
+              <IntersectionCanvas {...sharedCanvasProps} />
             </div>
             <QuickSidebar
               config={inspectorConfig}
