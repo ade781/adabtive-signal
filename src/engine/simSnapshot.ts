@@ -18,6 +18,7 @@ import {
   CycleRecord,
   DriverArchetype,
   EmergencyPreemptionState,
+  PakOgahState,
   PhaseRecord,
   RoadMicroHazard,
   SignalColor,
@@ -84,6 +85,7 @@ export interface SnapshotContext {
   microHazards: RoadMicroHazard[];
   incidents: IncidentSystem;
   eventDirector: EventDirector;
+  pakOgah?: PakOgahState | null;
   phaseHistory: PhaseRecord[];
   cycleHistory: CycleRecord[];
   getArmDisplayColor: (armId: string) => SignalColor;
@@ -231,6 +233,8 @@ export function buildSimSnapshot(ctx: SnapshotContext): SimSnapshot {
         reverseTimer: _rtm,
         reverseCooldown: _rcd,
         reverseSteerDir: _rsd,
+        reverseAttempts: _ra,
+        lastRevStartDist: _lrsd,
         markedCrossCounted: _mcc,
         turnSignalActive: _tsa,
         signalLeadTimer: _slt,
@@ -244,6 +248,22 @@ export function buildSimSnapshot(ctx: SnapshotContext): SimSnapshot {
         speedSamples: _ssmp,
         frustrationAccum: _facc,
         frustrationSamples: _fsmp,
+        turnApexBias: _tab,
+        avoidSpringOffset: _aso,
+        avoidSpringVel: _asv,
+        startleTimer: _stt,
+        startlePhase: _stp,
+        startleCooldown: _stcd,
+        swarmLeaderId: _sli,
+        cutInChecked: _cic,
+        stickyBlinkerTimer: _sbt,
+        wrongBlinkerDone: _wbd,
+        dropOffTimer: _dot,
+        dropOffDone: _dod,
+        hornChainTimer: _hct,
+        ojolPauseTimer: _opt,
+        ojolPauseDone: _opd,
+        brakePumpPhase: _bpp,
         ...rest
       } = v;
       return {
@@ -295,6 +315,10 @@ export function buildSimSnapshot(ctx: SnapshotContext): SimSnapshot {
         isPlayerControlled: Boolean(v.isPlayerControlled),
         damage: v.damage !== undefined ? +v.damage.toFixed(2) : undefined,
         impactTimer: v.impactTimer !== undefined ? +v.impactTimer.toFixed(2) : undefined,
+        microClass: v.microClass ?? 'standard',
+        hazardActive: Boolean(v.hazardActive),
+        shoulderSneakActive: Boolean(v.shoulderSneakActive),
+        dropOffState: v.dropOffState ?? 'none',
       };
     }),
     stats: {
@@ -369,5 +393,6 @@ export function buildSimSnapshot(ctx: SnapshotContext): SimSnapshot {
     sideFrictionZones: sideFrictionSnap,
     microHazards: ctx.microHazards,
     incidents: incidentsSnap,
+    pakOgah: ctx.pakOgah ?? null,
   };
 }

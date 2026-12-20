@@ -33,6 +33,7 @@ import {
   drawScreenSpaceArchetypePills,
   drawSelectedLockTag,
   drawMicroHazards,
+  drawPakOgah,
   drawSideFrictionZones,
   drawSkidMarks,
   drawVectorCompassFallback,
@@ -920,6 +921,10 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
     // 2b. Ide #6: Pedestrians (top-down architectural figures above road/markings)
     if (snap.pedestrians && snap.pedestrians.length > 0) {
       drawPedestrians(ctx, snap.pedestrians, simTime, pulseWave, sunShadow);
+    }
+
+    if (snap.pakOgah && snap.pakOgah.active) {
+      drawPakOgah(ctx, snap.pakOgah);
     }
 
     // 2c. Ide #9: Rising smoke/steam wisps for unresolved incidents (above vehicles)

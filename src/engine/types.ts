@@ -281,6 +281,18 @@ export interface Point2D {
   y: number;
 }
 
+export type MicroVehicleClass = 'standard' | 'ojol' | 'slow_utility' | 'taxi';
+
+export interface PakOgahState {
+  active: boolean;
+  x: number;
+  y: number;
+  allowAxis: 'NS' | 'EW';
+  switching: boolean;
+  phaseTimer: number;
+  wavePhase: number;
+}
+
 export interface Vehicle {
   id: number;
   vClass: VehicleClass;
@@ -369,6 +381,10 @@ export interface Vehicle {
   isPlayerControlled?: boolean;
   damage?: number;
   impactTimer?: number;
+  microClass?: MicroVehicleClass;
+  hazardActive?: boolean;
+  shoulderSneakActive?: boolean;
+  dropOffState?: 'none' | 'pull_in' | 'stopped' | 'pull_out';
 }
 
 export interface PhaseRecord {
@@ -489,4 +505,5 @@ export interface SimSnapshot {
   sideFrictionZones?: SideFrictionZone[];
   microHazards?: RoadMicroHazard[];
   incidents?: IncidentEvent[];
+  pakOgah?: PakOgahState | null;
 }

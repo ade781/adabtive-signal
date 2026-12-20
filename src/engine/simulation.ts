@@ -74,6 +74,7 @@ import { RoadMicroHazardSystem } from './roadHazards';
 import { SimEvent, SimEventQueue } from './simEvents';
 import { SideFrictionSystem } from './sideFrictionSystem';
 import { SpatialHashGrid } from './spatialHash';
+import { isLateralMoveSafeAgainstNeighbors } from './lateralGuard';
 import {
   clampCandidateLateralStep,
   computeCurvatureTargetSpeed,
@@ -101,6 +102,7 @@ import {
   DriverArchetype,
   EmergencyPreemptionState,
   ManualInputState,
+  PakOgahState,
   PhaseRecord,
   SideFrictionZone,
   SignalColor,
@@ -216,6 +218,16 @@ export class TrafficSimulation {
   private envState: EnvironmentState = evaluateEnvironment(0, DEFAULT_ENVIRONMENT);
   private mapContext: MapBehavioralContext = resolveMapContext(DEFAULT_CONFIG);
   private frictionGrid = new SpatialFrictionGrid(28, 90);
+  private pakOgah: PakOgahState = {
+    active: false,
+    x: 0,
+    y: 0,
+    allowAxis: 'NS',
+    switching: false,
+    phaseTimer: 0,
+    wavePhase: 0,
+  };
+  private armQueueCache: Record<string, number> = Object.create(null);
 
   constructor(initialConfig?: Partial<SimConfig>) {
     this.config = normalizeConfig({ ...DEFAULT_CONFIG, ...initialConfig });
@@ -491,6 +503,8 @@ export class TrafficSimulation {
     this.mapContext = resolveMapContext(this.config);
     this.frictionGrid.reset(Math.max(55, Math.ceil(this.compiledTopology.maxExtentMeters)));
     this.spatialHash.clear();
+    this.pakOgah = { active: false, x: 0, y: 0, allowAxis: 'NS', switching: false, phaseTimer: 0, wavePhase: 0 };
+    this.armQueueCache = Object.create(null);
   }
 
   public updateConfig(partial: Partial<SimConfig>): void {
@@ -1205,40 +1219,108 @@ export class TrafficSimulation {
     }
 
     const activeCenter = laneCenters[v.laneIndex] ?? getGlobalLat(v.laneIndex, 0, armLw);
-    v.targetLateralOffset = res.targetGlobalLat - activeCenter;
+    let desiredGlobalLat = res.targetGlobalLat;
+
+    // #5 Motorcycle Swarm Momentum: trail a moving/launching lead bike carving a nearby gap
+    v.swarmLeaderId = undefined;
+    if (v.distanceAlongPath < v.stopLineDist - 2.0 && (light === 'green' || nearestGap > 2.2)) {
+      let bestLead: SimVehicle | null = null;
+      let bestFwd = 8.0;
+      const nearbySwarm = this.spatialHash.queryRadius(v.x, v.y, 10, this.queryBufB);
+      for (let i = 0; i < nearbySwarm.length; i++) {
+        const o = nearbySwarm[i];
+        if (o.id === v.id || o.vClass !== 'motor' || o.originArm !== v.originArm) continue;
+        const fwd = o.distanceAlongPath - v.distanceAlongPath;
+        if (fwd < 1.5 || fwd >= bestFwd) continue;
+        const oCenter = laneCenters[o.laneIndex] ?? getGlobalLat(o.laneIndex, 0, armLw);
+        const oGlobal = oCenter + o.lateralOffset;
+        if (Math.abs(oGlobal - desiredGlobalLat) < 1.35 && (o.speed >= 1.2 || light === 'green')) {
+          bestFwd = fwd;
+          bestLead = o;
+        }
+      }
+      if (bestLead) {
+        const lCenter = laneCenters[bestLead.laneIndex] ?? getGlobalLat(bestLead.laneIndex, 0, armLw);
+        const lGlobal = lCenter + bestLead.lateralOffset;
+        desiredGlobalLat = desiredGlobalLat * 0.55 + lGlobal * 0.45;
+        v.swarmLeaderId = bestLead.id;
+        if (light === 'green' && v.reactionTimer > 0.08) {
+          v.reactionTimer = Math.max(0.05, v.reactionTimer * 0.6);
+        }
+      }
+    }
+
+    // #6 Motorcycle Shoulder Sneak: under dense slow queues, low-discipline/ojol/courier motors
+    // borrow outer curb edge (+0.45m) then zipper back inside before the stop line/zebra cross
+    const armQueue = this.armQueueCache[v.originArm] ?? 0;
+    const sneakTraits = getDriverTraits(v);
+    const eligibleSneak =
+      armQueue >= 8 &&
+      v.speed < 1.5 &&
+      v.distanceAlongPath > 8.0 &&
+      v.distanceAlongPath < v.stopLineDist - 8.5 &&
+      discipline.discipline < 0.72 &&
+      (sneakTraits.archetype === 'hurried' ||
+        sneakTraits.archetype === 'courier' ||
+        v.microClass === 'ojol');
+    if (eligibleSneak) {
+      const curbMax = armGeom.halfMedian + armGeom.inWidth + 0.35;
+      desiredGlobalLat = Math.max(desiredGlobalLat, curbMax - effClearanceWidth(v) * 0.5);
+      v.shoulderSneakActive = true;
+    } else {
+      v.shoulderSneakActive = false;
+    }
+
+    v.targetLateralOffset = desiredGlobalLat - activeCenter;
     v.crossingMarking = res.crossingMarking;
     v.stagingAngle = res.stagingAngle;
     return res.isRhkPacking;
   }
 
   /**
-   * Active Horn Stimulus: wakes attention-drifted leaders on green, raises tailgate pressure,
-   * and gently nudges slow leaders on multi-lane roads toward the outer left lane (LHT).
+   * #10 Active Horn Domino Chain Reaction: wakes attention-drifted leaders on green,
+   * propagates up to 3 vehicles ahead along the same arm with per-archetype reactions
+   * (defensive yields/moves, hurried/frustrated may briefly stubborn-delay or honk back).
    */
   private emitHornStimulus(sender: SimVehicle): void {
     const cosH = Math.cos(sender.heading);
     const sinH = Math.sin(sender.heading);
-    const nearby = this.spatialHash.queryRadius(sender.x, sender.y, 16, this.queryBufB);
+    const nearby = this.spatialHash.queryRadius(sender.x, sender.y, 26, this.queryBufB);
+    const hits: { target: SimVehicle; fwd: number }[] = [];
     for (let i = 0; i < nearby.length; i++) {
       const target = nearby[i];
       if (target.id === sender.id || target.inIncidentId !== undefined) continue;
       const dx = target.x - sender.x;
       const dy = target.y - sender.y;
       const fwd = dx * cosH + dy * sinH;
-      if (fwd < 0.2 || fwd > 15.0) continue;
+      if (fwd < 0.2 || fwd > 24.0) continue;
       const lat = Math.abs(-dx * sinH + dy * cosH);
       if (lat > 3.2) continue;
-
+      hits.push({ target, fwd });
+    }
+    hits.sort((a, b) => a.fwd - b.fwd);
+    const maxChain = Math.min(3, hits.length);
+    for (let i = 0; i < maxChain; i++) {
+      const { target } = hits[i];
+      const atten = 1 - i * 0.28;
       const tTraits = getDriverTraits(target);
-      // Wake up attention-drifted leader sitting on green!
       if (target.reactionTimer > 0.05) {
-        target.reactionTimer = Math.max(0, target.reactionTimer * 0.25);
+        target.reactionTimer = Math.max(0, target.reactionTimer * (0.2 + i * 0.15));
       }
-      // Boost tailgate pressure & urge slight left courtesy drift if responsive
-      if (target.originArm === sender.originArm && target.speed < sender.speed + 2.0) {
-        target.tailgatePressure = Math.min(1, (target.tailgatePressure ?? 0) + 0.35);
+      if (target.originArm === sender.originArm && target.speed < sender.speed + 2.5) {
+        target.tailgatePressure = Math.min(1, (target.tailgatePressure ?? 0) + 0.35 * atten);
+        target.frustration = Math.min(1, (target.frustration ?? 0) + 0.08 * atten * tTraits.frustrationGrowMult);
         if (tTraits.hornYieldSens >= 0.45 && target.vClass !== 'heavy' && !target.isReversing) {
-          target.targetLateralOffset = Math.min(1.1, target.targetLateralOffset + 0.28 * tTraits.hornYieldSens);
+          target.targetLateralOffset = Math.min(1.1, target.targetLateralOffset + 0.28 * tTraits.hornYieldSens * atten);
+        } else if (
+          i === 0 &&
+          (tTraits.archetype === 'hurried' || tTraits.archetype === 'courier') &&
+          (target.frustration ?? 0) > 0.45 &&
+          (target.hornChainTimer ?? 0) <= 0
+        ) {
+          // Aggressive driver honks back briefly / hesitates in stubbornness
+          target.hornChainTimer = 0.35 + this.rng() * 0.35;
+          target.hesitationTimer = Math.max(target.hesitationTimer ?? 0, 0.22);
         }
       }
     }
@@ -1440,6 +1522,11 @@ export class TrafficSimulation {
 
     let anyActiveOncomingOvertaker = false;
     let emergencyVeh: SimVehicle | null = null;
+    let activeDropOffs = 0;
+    let totalQueue = 0;
+    for (const key in this.armQueueCache) {
+      this.armQueueCache[key] = 0;
+    }
     for (let i = 0; i < this.vehicles.length; i++) {
       const veh = this.vehicles[i];
       const ov = veh.overtakeState;
@@ -1449,6 +1536,38 @@ export class TrafficSimulation {
       if (veh.isEmergency && !veh.hasExitedIntersection && !emergencyVeh) {
         emergencyVeh = veh;
       }
+      if (veh.dropOffState && veh.dropOffState !== 'none') {
+        activeDropOffs += 1;
+      }
+      if (veh.distanceAlongPath < veh.stopLineDist && veh.speed < QUEUE_SPEED_THRESHOLD) {
+        this.armQueueCache[veh.originArm] = (this.armQueueCache[veh.originArm] ?? 0) + 1;
+        totalQueue += 1;
+      }
+    }
+    void totalQueue;
+
+    // #9 Pak Ogah / Supeltas: activates in Flash mode (flashing amber / signals off)
+    const shouldActivatePakOgah = this.signalMode === 'flash-yellow';
+    if (shouldActivatePakOgah) {
+      this.pakOgah.active = true;
+      this.pakOgah.x = 0.0;
+      this.pakOgah.y = 0.0;
+      this.pakOgah.wavePhase += dt * 4.8;
+      this.pakOgah.phaseTimer += dt;
+      const limit = this.pakOgah.switching ? 1.2 : 6.0;
+      if (this.pakOgah.phaseTimer >= limit) {
+        this.pakOgah.phaseTimer = 0;
+        if (this.pakOgah.switching) {
+          this.pakOgah.switching = false;
+          this.pakOgah.allowAxis = this.pakOgah.allowAxis === 'NS' ? 'EW' : 'NS';
+        } else {
+          this.pakOgah.switching = true;
+        }
+      }
+    } else {
+      this.pakOgah.active = false;
+      this.pakOgah.phaseTimer = 0;
+      this.pakOgah.switching = false;
     }
 
     const decisions: {
@@ -1511,6 +1630,46 @@ export class TrafficSimulation {
       }
       if (v.hesitationTimer && v.hesitationTimer > 0) {
         v.hesitationTimer = Math.max(0, v.hesitationTimer - dt);
+      }
+      if (v.startleCooldown && v.startleCooldown > 0) {
+        v.startleCooldown = Math.max(0, v.startleCooldown - dt);
+      }
+      if (v.hornChainTimer && v.hornChainTimer > 0) {
+        v.hornChainTimer = Math.max(0, v.hornChainTimer - dt);
+        if (v.hornChainTimer <= 0 && (v.hornCooldown ?? 0) <= 0) {
+          this.emitHornStimulus(v);
+          v.hornCooldown = 3.2;
+        }
+      }
+      if (v.ojolPauseTimer && v.ojolPauseTimer > 0) {
+        v.ojolPauseTimer = Math.max(0, v.ojolPauseTimer - dt);
+      }
+      if (v.stickyBlinkerTimer && v.stickyBlinkerTimer > 0) {
+        v.stickyBlinkerTimer = Math.max(0, v.stickyBlinkerTimer - dt);
+      }
+      // #4 Startle Response & Over-Braking when TTC suddenly drops below 1.35s
+      if (
+        !v.isReversing &&
+        !v.isEmergency &&
+        !v.isPlayerControlled &&
+        v.ttcMin !== undefined &&
+        v.ttcMin < 1.35 &&
+        v.speed > 3.2 &&
+        (v.startleCooldown ?? 0) <= 0 &&
+        (v.startleTimer ?? 0) <= 0
+      ) {
+        v.startleTimer = 0.55 + this.rng() * 0.4;
+        v.startlePhase = 1; // 1=dead-time, 2=over-brake, 3=hesitate
+        v.startleCooldown = 6.0;
+      }
+      if ((v.startleTimer ?? 0) > 0) {
+        v.startleTimer = Math.max(0, (v.startleTimer ?? 0) - dt);
+        const rem = v.startleTimer ?? 0;
+        if (rem > 0.65) v.startlePhase = 1;
+        else if (rem > 0.25) v.startlePhase = 2;
+        else v.startlePhase = 3;
+      } else {
+        v.startlePhase = 0;
       }
 
       const wasBrakingHard = Boolean(v.brakingHard);
@@ -1859,7 +2018,7 @@ export class TrafficSimulation {
           stoppingForSignal = true;
           const sigKind = holdYellowBox
             ? 'yellow-box'
-            : holdConflictCorridor
+            : holdConflictCorridor || holdForOccupiedBox
               ? 'conflict-corridor'
               : stopForYellow
                 ? 'signal-yellow'
@@ -2012,21 +2171,39 @@ export class TrafficSimulation {
         weather,
         this.envState.ambientDarkness
       );
-      // Ide #7 & #8: Archetype-specific turn signal onset with authentic late / forget imperfection
+      // #11 Wrong Blinker (sein ngaco), Sticky Blinker, & Late/Forget imperfections
       if (!v.laneChangeDir && !v.pendingLaneChangeDir && (!v.overtakeState || v.overtakeState === 'none')) {
         const bMode = v.blinkerBehavior ?? 'normal';
         const effOnsetDist = bMode === 'late' ? Math.min(11.5, vTraits.signalOnsetDist * 0.42) : vTraits.signalOnsetDist;
         const canShowBlinker = bMode !== 'forget' || v.distanceAlongPath >= v.stopLineDist + 0.5;
-        v.turnSignalActive =
-          canShowBlinker &&
-          v.distanceAlongPath < v.exitLineDist &&
-          v.distanceAlongPath > v.stopLineDist - effOnsetDist
-            ? v.turn === 'uturn'
-              ? 'right'
-              : v.turn === 'left' || v.turn === 'right'
-                ? v.turn
-                : null
-            : null;
+        const realTurnDir: 'left' | 'right' | null =
+          v.turn === 'uturn'
+            ? 'right'
+            : v.turn === 'left' || v.turn === 'right'
+              ? v.turn
+              : null;
+        if (v.hasExitedIntersection && (v.stickyBlinkerTimer ?? 0) > 0 && realTurnDir) {
+          v.turnSignalActive = realTurnDir;
+        } else if (
+          bMode === 'wrong' &&
+          !v.wrongBlinkerDone &&
+          realTurnDir &&
+          v.distanceAlongPath > v.stopLineDist - 18.0 &&
+          v.distanceAlongPath < v.stopLineDist - 5.5
+        ) {
+          // Intentionally blinks opposite direction before realizing & correcting near stop line
+          v.turnSignalActive = realTurnDir === 'left' ? 'right' : 'left';
+        } else {
+          if (bMode === 'wrong' && v.distanceAlongPath >= v.stopLineDist - 5.5) {
+            v.wrongBlinkerDone = true;
+          }
+          v.turnSignalActive =
+            canShowBlinker &&
+            v.distanceAlongPath < v.exitLineDist &&
+            v.distanceAlongPath > v.stopLineDist - effOnsetDist
+              ? realTurnDir
+              : null;
+        }
       }
 
       const nearbyConflict = this.spatialHash.queryRadius(
@@ -2337,6 +2514,160 @@ export class TrafficSimulation {
         }
       }
 
+      // #12 Dynamic Curb Drop-Off (ojol / taxi ONLY — strictly NO angkot)
+      if (
+        !v.isEmergency &&
+        !v.isReversing &&
+        !v.isSlipLane &&
+        !v.isUTurn &&
+        (v.microClass === 'ojol' || v.microClass === 'taxi')
+      ) {
+        const dState = v.dropOffState ?? 'none';
+        if (
+          dState === 'none' &&
+          !v.dropOffDone &&
+          activeDropOffs < 2 &&
+          v.distanceAlongPath > v.stopLineDist - 34.0 &&
+          v.distanceAlongPath < v.stopLineDist - 18.0 &&
+          v.speed > 1.2 &&
+          (armGeom?.def.inLanes ?? 1) >= 2 &&
+          v.laneIndex === (armGeom?.def.inLanes ?? 1) - 1 &&
+          this.rng() < 0.0025 * (v.microClass === 'ojol' ? 1.3 : 1.0)
+        ) {
+          v.dropOffState = 'pull_in';
+          v.dropOffTimer = 2.2 + this.rng() * 1.8;
+          activeDropOffs += 1;
+        } else if (dState === 'pull_in') {
+          const outerEdge = Math.max(0.35, lw * 0.5 - effClearanceWidth(v) * 0.5 + 0.15);
+          v.targetLateralOffset = outerEdge;
+          v.turnSignalActive = 'left';
+          desiredV = Math.min(desiredV, 2.2);
+          if (Math.abs(v.lateralOffset - outerEdge) < 0.25 && v.speed < 2.6) {
+            v.dropOffState = 'stopped';
+          }
+        } else if (dState === 'stopped') {
+          v.dropOffTimer = Math.max(0, (v.dropOffTimer ?? 0) - dt);
+          desiredV = 0;
+          if ((v.dropOffTimer ?? 0) <= 0) {
+            v.dropOffState = 'pull_out';
+            v.turnSignalActive = 'right';
+          }
+        } else if (dState === 'pull_out') {
+          v.targetLateralOffset = 0;
+          v.turnSignalActive = 'right';
+          desiredV = Math.min(desiredV, 4.0);
+          if (Math.abs(v.lateralOffset) < 0.25) {
+            v.dropOffState = 'none';
+            v.dropOffDone = true;
+          }
+        }
+      }
+
+      // #7 Ojol brief check-phone pause on green launch (1-shot, outside box)
+      if (
+        v.microClass === 'ojol' &&
+        !v.ojolPauseDone &&
+        (v.dropOffState ?? 'none') === 'none' &&
+        v.distanceAlongPath < v.stopLineDist - 4.0 &&
+        light === 'green' &&
+        v.speed < 0.5 &&
+        this.rng() < 0.008
+      ) {
+        v.ojolPauseTimer = 0.7 + this.rng() * 0.6;
+        v.ojolPauseDone = true;
+      }
+      if ((v.ojolPauseTimer ?? 0) > 0) {
+        desiredV = 0;
+      }
+
+      // #8 Last-Second Cut-In: low-discipline vehicle realizes lane shift 12-24m before stop line
+      if (
+        !v.cutInChecked &&
+        !v.isEmergency &&
+        !v.isReversing &&
+        !v.laneChangeDir &&
+        (!v.overtakeState || v.overtakeState === 'none') &&
+        (armGeom?.def.inLanes ?? 1) >= 2 &&
+        v.distanceAlongPath >= v.stopLineDist - 24.0 &&
+        v.distanceAlongPath <= v.stopLineDist - 12.0
+      ) {
+        v.cutInChecked = true;
+        const cutProb = 0.045 * Math.max(0.2, 1.3 - discipline.discipline);
+        if (this.rng() < cutProb) {
+          const oldLane = v.laneIndex;
+          const nextLane = oldLane === 0 ? 1 : oldLane - 1;
+          const nextCompiled = this.compiledTopology.pathLookup[v.originArm]?.[v.turn]?.[nextLane];
+          if (nextCompiled) {
+            const oldCenter = armGeom?.inLaneCenters[oldLane] ?? getGlobalLat(oldLane, 0, lw);
+            const newCenter = armGeom?.inLaneCenters[nextLane] ?? getGlobalLat(nextLane, 0, lw);
+            const candGlobal = oldCenter + v.lateralOffset;
+            const nearbyCut = this.spatialHash.queryRadius(v.x, v.y, 12, this.queryBufB);
+            if (isLateralMoveSafeAgainstNeighbors(v, newCenter, candGlobal, lw, armGeom?.inLaneCenters, nearbyCut, dt, 0.25)) {
+              v.laneIndex = nextLane;
+              v.destLaneIndex = nextCompiled.destLane;
+              v.pathKey = nextCompiled.key;
+              v.compiledPath = nextCompiled;
+              v.path = makeVehiclePathWrapper(nextCompiled);
+              v.stopLineDist = nextCompiled.stopLineDist;
+              v.exitLineDist = nextCompiled.exitLineDist;
+              v.totalPathLength = nextCompiled.totalPathLength;
+              v.lateralOffset += oldCenter - newCenter;
+              v.targetLateralOffset = 0;
+              v.laneChangeDir = nextLane > oldLane ? 'left' : 'right';
+              v.turnSignalActive = v.laneChangeDir;
+            }
+          }
+        }
+      }
+
+      // #9 Pak Ogah obedience (Flash mode or heavy congestion)
+      if (this.pakOgah.active && !v.isEmergency && !v.isSlipLane && !v.isUTurn && v.distanceAlongPath < v.stopLineDist && !alreadyInBox) {
+        const myAxis: 'NS' | 'EW' = v.originArm === 'north' || v.originArm === 'south' ? 'NS' : 'EW';
+        const obeyProb = 0.62 + 0.30 * discipline.discipline;
+        const obeysPakOgah = ((v.id * 37) % 100) / 100 < obeyProb;
+        if (obeysPakOgah && (this.pakOgah.switching || this.pakOgah.allowAxis !== myAxis) && distToStop > -0.2 && distToStop < 16.0) {
+          if (distToStop < nearestGap) {
+            nearestGap = Math.max(0.15, distToStop);
+            leadSpeed = 0;
+            stoppingForSignal = true;
+            this.arbitrator.proposeValues('yield', 'Pak Ogah Tahan', nearestGap, 0, 0, undefined, true);
+          }
+        }
+      }
+
+      // #11 Dual Hazard Lights + early trailing caution when leader has hazard active
+      v.hazardActive =
+        Boolean(v.isReversing) ||
+        v.overtakeState === 'abort' ||
+        v.dropOffState === 'stopped' ||
+        v.startlePhase === 2 ||
+        (weather.rainIntensity >= 0.6 && v.speed < 1.2 && !v.isEmergency);
+      if (blockingLeader?.hazardActive && Number.isFinite(nearestGap) && nearestGap < 18.0) {
+        desiredV = Math.min(desiredV, Math.max(2.2, v.speed * 0.85));
+      }
+
+      // #3 Asymmetric Avoidance S-Curve spring-damper for hazard/side-friction dodge
+      {
+        const rawTargetAvoid = v.hazardAvoidOffset ?? 0;
+        const curAvoid = v.avoidSpringOffset ?? 0;
+        const curAvoidVel = v.avoidSpringVel ?? 0;
+        const omega = vTraits.archetype === 'hurried' || vTraits.archetype === 'courier' ? 6.2 : v.vClass === 'heavy' ? 2.6 : 4.2;
+        const zeta = vTraits.archetype === 'hurried' || vTraits.archetype === 'courier' ? 0.68 : 0.92;
+        const accAvoid = omega * omega * (rawTargetAvoid - curAvoid) - 2 * zeta * omega * curAvoidVel;
+        const nextAvoidVel = curAvoidVel + accAvoid * dt;
+        const nextAvoid = curAvoid + nextAvoidVel * dt;
+        v.avoidSpringOffset = Math.abs(nextAvoid) < 0.005 && Math.abs(rawTargetAvoid) < 0.005 ? 0 : nextAvoid;
+        v.avoidSpringVel = nextAvoidVel;
+        v.hazardAvoidOffset = v.avoidSpringOffset;
+      }
+
+      // #4 Apply startle over-brake / hesitation phase
+      if (v.startlePhase === 2) {
+        desiredV *= 0.42;
+      } else if (v.startlePhase === 3) {
+        desiredV *= 0.72;
+      }
+
       // 6b. GLOSA Green-End Anticipation, Platoon Start-up Discharge, Multi-Leader Shockwave & Zipper Give-Way
       let glosaHeadwayMult = 1.0;
       let glosaLaunchBoostScale = 1.0;
@@ -2483,12 +2814,20 @@ export class TrafficSimulation {
       }
 
       // 8. Reverse Gear Clearance Scan, Anti-Stuck Reverse Trigger & Improved IDM (IIDM)
+      const nearBoxOrWrongLane =
+        vInsideBox ||
+        v.distanceAlongPath >= v.stopLineDist - 12.0 ||
+        Boolean(v.overtakeState && v.overtakeState !== 'none') ||
+        Boolean(v.crossingMarking) ||
+        Math.abs(v.lateralOffset) > lw * 0.65;
       let nearestRearGap = Infinity;
       const checkReverseCandidate =
         Boolean(v.isReversing) ||
-        (((v.boxWaitTime ?? 0) >= 2.0 || (v.stuckTimer ?? 0) >= 2.0 || v.overtakeState === 'abort' || v.overtakeState === 'merge_back') &&
-          (v.reverseCooldown ?? 0) <= 0 &&
-          v.distanceAlongPath > 3.2);
+        (nearBoxOrWrongLane &&
+          (v.reverseAttempts ?? 0) < 3 &&
+          (((v.boxWaitTime ?? 0) >= 2.0 || (v.stuckTimer ?? 0) >= 2.0 || v.overtakeState === 'abort' || v.overtakeState === 'merge_back') &&
+            (v.reverseCooldown ?? 0) <= 0 &&
+            v.distanceAlongPath > 3.2));
 
       if (checkReverseCandidate) {
         const myEffW = effClearanceWidth(v);
@@ -2538,15 +2877,15 @@ export class TrafficSimulation {
           physicalGap < 0.85 &&
           blockingLeader !== null &&
           !blockingLeader.isReversing &&
-          (blockingLeader.originArm !== v.originArm ||
+          (vInsideBox ||
+            blockingLeader.originArm !== v.originArm ||
             Boolean(blockingLeader.overtakeState && blockingLeader.overtakeState !== 'none')) &&
           negotiateDeadlockPriority(v, blockingLeader) === 'yield';
         const generalFreezeRecovery =
           (v.stuckTimer ?? 0) >= 3.2 &&
-          !stoppingForSignal &&
           !isQueuedBehindRed &&
-          !v.isYielding &&
-          !v.holdingYellowBox &&
+          !(stoppingForSignal && (light === 'red' || light === 'yellow')) &&
+          !(v.holdingYellowBox && (v.stuckTimer ?? 0) < 5.0) &&
           physicalGap < 0.55 &&
           blockingLeader !== null &&
           !blockingLeader.isReversing;
@@ -2554,13 +2893,19 @@ export class TrafficSimulation {
         if ((trappedOncomingAbort || deadlockedInBoxOrHeadOn || generalFreezeRecovery) && nearestRearGap >= minRearSpace) {
           v.isReversing = true;
           v.reverseTimer = trappedOncomingAbort ? 1.5 : 1.15;
+          v.lastRevStartDist = v.distanceAlongPath;
+          v.reverseAttempts = (v.reverseAttempts ?? 0) + 1;
           v.prevAccel = 0;
           this.reverseRecoveryCount += 1;
           if (!v.overtakeState || v.overtakeState === 'none') {
-            // Subtle evasive steering offset while backing out so next forward attempt avoids the same pin
-            const dirNudge = v.turn === 'right' ? -0.32 : 0.32;
-            const maxLaneDrift = Math.max(0.25, lw * 0.32);
-            v.targetLateralOffset = Math.max(-maxLaneDrift, Math.min(maxLaneDrift, v.lateralOffset + dirNudge));
+            if (Math.abs(v.lateralOffset) > lw * 0.35) {
+              // Steer back toward legal lane center instead of pushing further off-lane
+              v.targetLateralOffset = 0;
+            } else {
+              const dirNudge = v.turn === 'right' ? -0.32 : 0.32;
+              const maxLaneDrift = Math.max(0.25, lw * 0.32);
+              v.targetLateralOffset = Math.max(-maxLaneDrift, Math.min(maxLaneDrift, v.lateralOffset + dirNudge));
+            }
           }
         }
       }
@@ -2573,14 +2918,18 @@ export class TrafficSimulation {
           physicalGap > 2.6 &&
           (v.reverseTimer ?? 0) < 0.65;
         if ((v.reverseTimer ?? 0) <= 0 || v.distanceAlongPath <= 1.2 || nearestRearGap <= 0.45 || clearedForward) {
+          const backedUpDist = (v.lastRevStartDist ?? v.distanceAlongPath) - v.distanceAlongPath;
           v.isReversing = false;
           v.reverseTimer = 0;
           v.reverseCooldown = 2.6;
           nextSpeed = 0;
           v.prevAccel = 0;
           v.brakingHard = false;
-          v.stuckTimer = 0;
-          v.boxWaitTime = 0;
+          // Preserve stall timers when reverse failed to gain meaningful clearance so escalation fires
+          if (clearedForward || backedUpDist >= 0.7) {
+            v.stuckTimer = 0;
+            v.boxWaitTime = 0;
+          }
         } else {
           const maxRev = (v.vClass === 'motor' ? 1.45 : v.vClass === 'car' ? 1.85 : 1.3) * weather.speedMult[v.vClass];
           const safeRev = Number.isFinite(nearestRearGap) ? Math.max(0.35, (nearestRearGap - 0.35) * 1.8) : maxRev;
@@ -2674,15 +3023,30 @@ export class TrafficSimulation {
             : brakeLimit;
         const targetAccel = Math.max(launchBoost, Math.max(hardBrakeLimit, Math.min(effAccel, rawAccel)));
 
+        // #1 Class-calibrated jerk + subtle brake-pump approach feel
+        const classJerkScale = v.vClass === 'motor' ? 1.25 : v.vClass === 'heavy' ? 0.45 : 0.85;
         const prevA = v.prevAccel ?? 0;
+        let adjTargetAccel = targetAccel;
+        if (
+          v.speed > 1.0 &&
+          v.speed < 5.5 &&
+          Number.isFinite(nearestGap) &&
+          nearestGap > 2.5 &&
+          nearestGap < 8.5 &&
+          effectiveLeadSpeed < 0.6 &&
+          targetAccel < -0.5
+        ) {
+          v.brakePumpPhase = (v.brakePumpPhase ?? 0) + dt * 7.5;
+          adjTargetAccel *= 0.88 + 0.14 * Math.sin(v.brakePumpPhase);
+        }
         const smoothedAccel = smoothLongitudinalAccel(
           prevA,
-          targetAccel,
+          adjTargetAccel,
           nearestGap,
           minGap,
           stoppingForSignal,
           dt,
-          traits.jerkMult
+          traits.jerkMult * classJerkScale
         );
         v.prevAccel = smoothedAccel;
         v.brakingHard = smoothedAccel < -effComfortDecel * 0.65;
@@ -2697,19 +3061,39 @@ export class TrafficSimulation {
         }
       }
 
-      // Tier 3b In-Box Cooperative Creep: prevent permanent 0 m/s freeze inside the intersection box
-      // Only creep when already genuinely committed inside the box (never creep across a red signal!)
+      // Tier 3b In-Box Cooperative Creep & Deadlock Breaker: prevent permanent 0 m/s freeze inside the box
+      const stalledExitWrongLane =
+        v.hasExitedIntersection &&
+        !v.isReversing &&
+        Math.abs(v.lateralOffset) > lw * 0.5 &&
+        (v.stuckTimer ?? 0) >= 2.0;
+      if (stalledExitWrongLane) {
+        v.targetLateralOffset = 0;
+        if (nextSpeed < 0.8 && (physicalGap > 0.2 || (v.stuckTimer ?? 0) >= 5.0)) {
+          nextSpeed = 1.1;
+        }
+      }
       if (
         !v.isReversing &&
-        !stoppingForSignal &&
         alreadyInBox &&
         vInsideBox &&
         (v.boxWaitTime ?? 0) >= 3.2 &&
-        nextSpeed < 0.6 &&
-        physicalGap > 0.15 &&
-        (!blockingLeader || blockingLeader.originArm !== v.originArm)
+        nextSpeed < 0.6
       ) {
-        nextSpeed = 1.05;
+        const isDeadlockCycleBreaker =
+          (v.boxWaitTime ?? 0) >= 5.0 &&
+          (blockingLeader === null || blockingLeader.speed < 0.35) &&
+          ((v.reverseAttempts ?? 0) >= 2 || nearestRearGap < (v.vClass === 'motor' ? 1.45 : 2.5));
+        if (isDeadlockCycleBreaker) {
+          v.targetLateralOffset = 0;
+          nextSpeed = 1.15;
+        } else if (
+          !stoppingForSignal &&
+          physicalGap > 0.15 &&
+          (!blockingLeader || blockingLeader.originArm !== v.originArm)
+        ) {
+          nextSpeed = 1.05;
+        }
       }
 
       // Post-incident cognitive memory (Ide #3): hard braking, abort overtake, or fresh reverse
@@ -2803,10 +3187,17 @@ export class TrafficSimulation {
       archStat.speedSum += nextSpeed;
       archStat.speedSamples += 1;
 
-      if (!v.isReversing && v.speed < 0.5 && !stoppingForSignal && !isQueuedBehindRed && !v.isYielding && !v.holdingYellowBox && !vInsideBox) {
+      const realSignalStop =
+        isQueuedBehindRed ||
+        (light === 'red' && v.distanceAlongPath < v.stopLineDist && !vInsideBox) ||
+        (stoppingForSignal && (light === 'red' || light === 'yellow'));
+      if (!v.isReversing && v.speed < 0.5 && !realSignalStop) {
         v.stuckTimer = (v.stuckTimer ?? 0) + dt;
-      } else if (v.speed >= 1.2 || stoppingForSignal || isQueuedBehindRed || v.isYielding || v.holdingYellowBox || v.isReversing) {
+      } else if (v.speed >= 1.2 || realSignalStop || v.isReversing) {
         v.stuckTimer = 0;
+        if (v.speed >= 1.5) {
+          v.reverseAttempts = 0;
+        }
       }
 
       const clampToStopLine =
@@ -2958,11 +3349,11 @@ export class TrafficSimulation {
       } else {
         const rawAdvance = v.speed * dt;
         const inBoxCreepOverride =
-          v.distanceAlongPath + v.length * 0.5 > v.stopLineDist + 0.05 &&
-          !v.hasExitedIntersection &&
-          (v.boxWaitTime ?? 0) >= 3.5 &&
-          physicalGap > 0.15 &&
-          !sameArmBlocked;
+          (v.distanceAlongPath + v.length * 0.5 > v.stopLineDist + 0.05 &&
+            !v.hasExitedIntersection &&
+            (((v.boxWaitTime ?? 0) >= 3.5 && physicalGap > 0.15 && !sameArmBlocked) ||
+              (v.boxWaitTime ?? 0) >= 5.0)) ||
+          (v.hasExitedIntersection && Math.abs(v.lateralOffset) > lw * 0.5 && (v.stuckTimer ?? 0) >= 5.0);
         let maxAdvance =
           hasBlockingLeader && Number.isFinite(physicalGap) && !inBoxCreepOverride
             ? Math.max(0, physicalGap + Math.max(0, physicalLeadSpeed) * dt - minBuffer)
@@ -2980,7 +3371,8 @@ export class TrafficSimulation {
       }
 
       if (v.speed < QUEUE_SPEED_THRESHOLD && v.distanceAlongPath < v.stopLineDist) v.waitingTime += dt;
-      if (v.distanceAlongPath + v.length * 0.5 > v.stopLineDist + 0.05 && !v.hasExitedIntersection) {
+      // Match alreadyInBox threshold (+0.25m) so vehicles halted slightly over stop line on red aren't flagged stuck
+      if (v.distanceAlongPath + v.length * 0.5 > v.stopLineDist + 0.25 && !v.hasExitedIntersection) {
         if (!v.isReversing && v.speed < 0.5) {
           v.boxWaitTime = (v.boxWaitTime ?? 0) + dt;
         } else if (v.speed >= 1.5 || v.isReversing) {
@@ -2992,6 +3384,9 @@ export class TrafficSimulation {
 
       if (!v.hasExitedIntersection && v.distanceAlongPath >= v.exitLineDist) {
         v.hasExitedIntersection = true;
+        if (v.blinkerBehavior === 'sticky' && v.turn !== 'straight') {
+          v.stickyBlinkerTimer = 3.2 + this.rng() * 1.6;
+        }
         this.boxReservation.releaseVehicle(v.id);
         if (v.isEmergency && !this.emergencyServedIds.has(v.id)) {
           this.emergencyServedIds.add(v.id);
@@ -3187,6 +3582,7 @@ export class TrafficSimulation {
       microHazards: this.config.microHazardsEnabled !== false ? this.microHazards.getHazards() : [],
       incidents: this.incidents,
       eventDirector: this.eventDirector,
+      pakOgah: this.pakOgah.active ? { ...this.pakOgah } : null,
       phaseHistory: this.phaseHistory,
       cycleHistory: this.cycleHistory,
       getArmDisplayColor: (armId) => this.getArmDisplayColor(armId),

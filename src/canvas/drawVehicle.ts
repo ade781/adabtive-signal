@@ -461,8 +461,21 @@ export function drawVehicle(
     }
   }
 
-  // 8. Ide #1: Front AND Rear Turn-Signal Blinkers + Synchronized Dual Hazard Flash
-  const isHazard = Boolean(v.isReversing || v.overtakeState === 'abort');
+  // 8. Ide #1 & #11: Front AND Rear Turn-Signal Blinkers + Synchronized Dual Hazard Flash
+  const isHazard = Boolean(v.isReversing || v.overtakeState === 'abort' || v.hazardActive);
+  // Subtle micro-class cue (no angkot): ojol green accent, taxi amber roof bar, slow_utility cargo bar
+  if (v.microClass === 'ojol' && v.vClass === 'motor') {
+    ctx.fillStyle = '#10B981';
+    ctx.beginPath();
+    ctx.arc(0, 0, Math.min(0.28, v.width * 0.28), 0, Math.PI * 2);
+    ctx.fill();
+  } else if (v.microClass === 'taxi' && v.vClass === 'car') {
+    ctx.fillStyle = '#FACC15';
+    ctx.fillRect(-0.28, -0.1, 0.56, 0.2);
+  } else if (v.microClass === 'slow_utility' && v.vClass === 'car') {
+    ctx.fillStyle = 'rgba(120, 113, 108, 0.72)';
+    ctx.fillRect(-v.width * 0.3, v.length * 0.08, v.width * 0.6, v.length * 0.26);
+  }
   const rawTurnDir =
     v.turn === 'uturn'
       ? 'right'

@@ -295,6 +295,8 @@ export function evaluatePriorityConflictYield(
         other.distanceAlongPath + other.length * 0.5 > other.stopLineDist + 0.5
       ) {
         const wait = other.boxWaitTime ?? 0;
+        // Cap courtesy yield at 5.0s so one stalled vehicle cannot freeze cross-arms forever
+        if (wait > 5.0) continue;
         const standardTrapped = canBaseCourtesy && wait >= 2.2;
         const disciplinedTrapped =
           canDisciplinedCourtesy &&
@@ -414,6 +416,7 @@ export function evaluatePriorityConflictYield(
 
       // Project opponent arrival using current velocity and smooth deceleration intent
       const oppDecelerating = Boolean(other.brakingHard) || (other.prevAccel ?? 0) < -1.0;
+      const oppFlashing = (other.flashActiveTimer ?? 0) > 0;
       const baseOppMin =
         oppDecelerating || (other.speed < 2.6 && distOtherToConflict > 8.0)
           ? Math.max(1.1, other.speed * 0.95)
@@ -423,8 +426,10 @@ export function evaluatePriorityConflictYield(
       const oppSpeed = Math.max(other.speed, baseOppMin);
       const tOppArrive = estimateKinematicArrivalTime(distOtherToConflict, oppSpeed, other);
       const tSelfClear = (Math.max(0, myConflictS - v.distanceAlongPath) + v.length + 2.3) / Math.max(4.0, v.speed + 2.4);
+      // High-beam dim-flash from opposing vehicle urges courteous drivers to yield immediately
+      const flashYieldBias = oppFlashing && vTraits.hornYieldSens >= 0.35 ? 1.1 : 0;
 
-      if (distOtherToConflict < 3.5 || tOppArrive < Math.max(critGap * 0.72, tSelfClear + 0.75)) {
+      if (distOtherToConflict < 3.5 || tOppArrive < Math.max(critGap * 0.72, tSelfClear + 0.75 + flashYieldBias)) {
         if (gapToStaging < closestYieldGap) {
           closestYieldGap = Math.max(0.15, gapToStaging);
           closestTargetId = other.id;

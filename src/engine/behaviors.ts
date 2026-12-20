@@ -7,7 +7,7 @@ import { evaluateMotorcycleCorridorTarget } from './motorcycleAI';
 import { SpatialHashGrid } from './spatialHash';
 import { predictSweptCollisionTTC } from './steeringAI';
 import { CompiledMovementPath, CompiledTopology } from './topologyTypes';
-import { SignalColor, SimConfig, Vehicle, VehicleClass } from './types';
+import { MicroVehicleClass, SignalColor, SimConfig, Vehicle, VehicleClass } from './types';
 
 export interface SimVehicle extends Vehicle {
   path: PathCache['north']['straight'][number];
@@ -35,6 +35,8 @@ export interface SimVehicle extends Vehicle {
   reverseTimer?: number;
   reverseCooldown?: number;
   reverseSteerDir?: number;
+  reverseAttempts?: number;
+  lastRevStartDist?: number;
   frustration?: number;
   markedCrossCounted?: boolean;
   svoAngle?: number;
@@ -90,13 +92,34 @@ export interface SimVehicle extends Vehicle {
   stagingAngle?: number;         // radians angled staging at red light (motor fan-out)
   hornCooldown?: number;         // cooldown before emitting another active horn
   flashActiveTimer?: number;     // remaining high-beam flash signaling duration
-  blinkerBehavior?: 'normal' | 'late' | 'forget';
+  blinkerBehavior?: 'normal' | 'late' | 'forget' | 'wrong' | 'sticky';
   hesitationTimer?: number;      // brief pre-turn hesitation sway timer
   inchingActive?: boolean;       // nose-in creep negotiation state
   earlyStartActive?: boolean;    // controlled early launch just before green (low discipline)
   straddleOffset?: number;       // soft dashed-line straddling offset in dense/undivided traffic
   hazardAvoidOffset?: number;    // active micro-hazard dodge offset
   hazardGripMult?: number;       // local surface grip multiplier from micro-hazards
+  // Indonesian gameplay & organic movement v3 runtime state (no angkot)
+  microClass?: MicroVehicleClass;
+  turnApexBias?: number;         // per-vehicle free-arc apex variation (-0.5..+0.5m)
+  avoidSpringOffset?: number;    // 2nd-order S-curve lateral avoidance displacement
+  avoidSpringVel?: number;       // lateral avoidance spring velocity
+  startleTimer?: number;         // remaining startle reaction time
+  startlePhase?: number;         // 0=none, 1=dead-time, 2=over-brake, 3=hesitate
+  startleCooldown?: number;      // prevents repetitive startle loops
+  swarmLeaderId?: number;        // motorcycle swarm gap-following leader
+  shoulderSneakActive?: boolean; // motor borrowing outer curb shoulder in dense jam
+  cutInChecked?: boolean;        // 1-shot guard for last-second lane cut-in
+  stickyBlinkerTimer?: number;   // keeps blinker on briefly after exiting box
+  wrongBlinkerDone?: boolean;    // switches wrong blinker to real turn near stop line
+  hazardActive?: boolean;        // dual amber hazard lights (rain stop / startle / drop-off)
+  dropOffState?: 'none' | 'pull_in' | 'stopped' | 'pull_out';
+  dropOffTimer?: number;         // duration stopped for ojol/taxi curb drop-off
+  dropOffDone?: boolean;         // 1-shot per trip so vehicle never loops drop-offs
+  hornChainTimer?: number;       // short delay before honking back / reacting to horn domino
+  ojolPauseTimer?: number;       // brief rider check-phone pause before launching
+  ojolPauseDone?: boolean;
+  brakePumpPhase?: number;       // subtle brake-pump approach oscillation
 }
 
 export function getGlobalLat(laneIndex: number, lateralOffset: number, lw: number, laneCenters?: readonly number[]): number {

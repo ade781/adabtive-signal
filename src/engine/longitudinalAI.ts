@@ -318,16 +318,16 @@ export function smoothLongitudinalAccel(
   const safeDt = Number.isFinite(dt) && dt > 0 ? dt : 0;
   const safeJerk = Number.isFinite(jerkScale) && jerkScale > 0 ? jerkScale : 1.0;
 
-  const criticalStop = nearestGap < safeMinGap * 0.9;
+  const criticalStop = nearestGap < safeMinGap * 0.65;
   if (targetA < prevA && criticalStop) {
     return targetA;
   }
 
   const imminentStop =
-    nearestGap < safeMinGap * 1.2 ||
-    (stoppingForSignal && nearestGap < Math.max(safeMinGap * 1.5, 4.2));
-  const maxBrakeJerk = imminentStop ? -55.0 * safeDt : -14.0 * safeJerk * safeDt;
-  const maxAccelJerk = 18.0 * safeJerk * safeDt;
+    nearestGap < safeMinGap * 1.15 ||
+    (stoppingForSignal && nearestGap < Math.max(safeMinGap * 1.4, 3.8));
+  const maxBrakeJerk = imminentStop ? -28.0 * safeJerk * safeDt : -10.5 * safeJerk * safeDt;
+  const maxAccelJerk = 13.5 * safeJerk * safeDt;
 
   return prevA + Math.max(maxBrakeJerk, Math.min(maxAccelJerk, targetA - prevA));
 }

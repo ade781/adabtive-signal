@@ -597,10 +597,18 @@ export function computePurePursuit2DSteer(
   const rawLookahead =
     effSpeed * (v.vClass === 'heavy' ? 0.68 : v.vClass === 'car' ? 0.56 : 0.48) +
     wheelbase * 1.15;
-  const lookahead = Math.max(
-    v.vClass === 'motor' ? 2.2 : v.vClass === 'heavy' ? 4.2 : 3.0,
-    Math.min(18.0, rawLookahead * traits.lookaheadMult)
-  );
+  const inTightLeftTurn =
+    v.turn === 'left' &&
+    !v.isSlipLane &&
+    !v.isReversing &&
+    v.distanceAlongPath > v.stopLineDist - 2.0 &&
+    !v.hasExitedIntersection;
+  const lookahead = inTightLeftTurn
+    ? Math.max(v.vClass === 'motor' ? 1.8 : v.vClass === 'heavy' ? 3.2 : 2.3, Math.min(4.2, rawLookahead * 0.68))
+    : Math.max(
+        v.vClass === 'motor' ? 2.2 : v.vClass === 'heavy' ? 4.2 : 3.0,
+        Math.min(18.0, rawLookahead * traits.lookaheadMult)
+      );
 
   const rawTargetDist = v.distanceAlongPath + (v.isReversing ? -lookahead : lookahead);
   const clampedDist = Math.max(0, Math.min(path.totalPathLength, rawTargetDist));
@@ -610,9 +618,23 @@ export function computePurePursuit2DSteer(
   // Extend straight along tangent when lookahead runs past path bounds to avoid target collapse
   const baseX = sample.x + Math.cos(sample.heading) * overshoot;
   const baseY = sample.y + Math.sin(sample.heading) * overshoot;
+  // Free-arc apex variation so vehicles don't trace identical rails through turns
+  let apexShift = 0;
+  if (
+    !v.isReversing &&
+    v.turn !== 'straight' &&
+    v.turnApexBias &&
+    v.exitLineDist > v.stopLineDist + 1.0 &&
+    clampedDist > v.stopLineDist &&
+    clampedDist < v.exitLineDist
+  ) {
+    const turnProg = (clampedDist - v.stopLineDist) / (v.exitLineDist - v.stopLineDist);
+    apexShift = v.turnApexBias * Math.sin(Math.PI * turnProg);
+  }
+  const effLatOffset = desiredLatOffset + apexShift;
   // Canvas Y-down LHT outward-left normal of heading is (sin h, -cos h)
-  const targetX = baseX + Math.sin(sample.heading) * desiredLatOffset;
-  const targetY = baseY - Math.cos(sample.heading) * desiredLatOffset;
+  const targetX = baseX + Math.sin(sample.heading) * effLatOffset;
+  const targetY = baseY - Math.cos(sample.heading) * effLatOffset;
 
   const dx = targetX - v.x;
   const dy = targetY - v.y;
@@ -622,7 +644,8 @@ export function computePurePursuit2DSteer(
   const localRight = -dx * sinH + dy * cosH; // +right = CW (+steer), -left = CCW (-steer) in Canvas Y-down
   const distToTarget = Math.hypot(localFwd, localRight);
 
-  const maxSteer = v.vClass === 'motor' ? 0.48 : v.vClass === 'car' ? 0.4 : 0.34;
+  // Align with MAX_WHEEL_ANGLE (0.72 rad) in vehicleKinematics so tight LHT left turns stay in lane
+  const maxSteer = v.vClass === 'motor' ? 0.7 : v.vClass === 'car' ? 0.68 : 0.64;
   let desiredSteer = 0;
   if (distToTarget > 1e-3) {
     const effLd = Math.max(wheelbase * 0.85, distToTarget);
@@ -635,8 +658,9 @@ export function computePurePursuit2DSteer(
 
   const prevSteer = v.steerAngle ?? 0;
   const safeDt = dt > 0 && Number.isFinite(dt) ? dt : 0;
+  const baseSteerRate = v.vClass === 'motor' ? 4.0 : v.vClass === 'car' ? 3.2 : 2.1;
   const maxSteerRate =
-    (v.vClass === 'motor' ? 3.2 : v.vClass === 'car' ? 2.4 : 1.5) *
+    (inTightLeftTurn ? baseSteerRate * 1.25 : baseSteerRate) *
     traits.steerRateMult *
     Math.max(0.25, weather.friction);
   const maxDelta = maxSteerRate * safeDt;

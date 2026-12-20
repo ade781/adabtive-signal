@@ -5,6 +5,7 @@ import {
   DriverArchetype,
   FrictionHeatmapSnapshot,
   IncidentEvent,
+  PakOgahState,
   Pedestrian,
   RoadMicroHazard,
   SideFrictionZone,
@@ -932,5 +933,48 @@ export function drawScreenSpaceArchetypePills(
     drawOnePill(v, false);
   }
 
+  ctx.restore();
+}
+
+/**
+ * Draws the informal Pak Ogah / Supeltas traffic director during Flash mode.
+ */
+export function drawPakOgah(ctx: CanvasRenderingContext2D, p: PakOgahState): void {
+  if (!p.active) return;
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  const angle = p.allowAxis === 'NS' ? 0 : Math.PI * 0.5;
+  ctx.rotate(angle);
+
+  // Pulsing ground control ring
+  ctx.strokeStyle = p.switching ? 'rgba(245, 158, 11, 0.7)' : 'rgba(16, 185, 129, 0.65)';
+  ctx.lineWidth = 0.14;
+  ctx.beginPath();
+  ctx.arc(0, 0, 1.05, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Animated waving arm holding baton
+  const wave = Math.sin(p.wavePhase) * 0.45;
+  ctx.strokeStyle = p.switching ? '#EF4444' : '#F97316';
+  ctx.lineWidth = 0.18;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(0.25, 0);
+  ctx.lineTo(0.85, wave);
+  ctx.stroke();
+
+  // High-vis orange vest torso + head
+  ctx.fillStyle = '#F97316';
+  ctx.beginPath();
+  ctx.arc(0, 0, 0.42, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#FEF08A';
+  ctx.lineWidth = 0.08;
+  ctx.stroke();
+
+  ctx.fillStyle = '#0F172A';
+  ctx.beginPath();
+  ctx.arc(0, 0, 0.2, 0, Math.PI * 2);
+  ctx.fill();
   ctx.restore();
 }

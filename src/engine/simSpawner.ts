@@ -412,12 +412,42 @@ export function trySpawnOneInSim(ctx: SpawnContext, vClass: VehicleClass): boole
         : 1.0;
     const discImp = Math.max(0.25, 1.35 - discipline.discipline);
     const blinkerRoll = ctx.rng();
-    const blinkerBehavior: 'normal' | 'late' | 'forget' =
-      blinkerRoll < traits.forgetBlinkerProb * discImp
-        ? 'forget'
-        : blinkerRoll < (traits.forgetBlinkerProb + traits.lateBlinkerProb) * discImp
-          ? 'late'
-          : 'normal';
+    const wrongProb = 0.025 * discImp;
+    const stickyProb = 0.045;
+    const blinkerBehavior: 'normal' | 'late' | 'forget' | 'wrong' | 'sticky' =
+      blinkerRoll < wrongProb
+        ? 'wrong'
+        : blinkerRoll < wrongProb + traits.forgetBlinkerProb * discImp
+          ? 'forget'
+          : blinkerRoll < wrongProb + (traits.forgetBlinkerProb + traits.lateBlinkerProb) * discImp
+            ? 'late'
+            : blinkerRoll < wrongProb + (traits.forgetBlinkerProb + traits.lateBlinkerProb) * discImp + stickyProb
+              ? 'sticky'
+              : 'normal';
+
+    // Local micro-classes (strictly no angkot)
+    const microRoll = ctx.rng();
+    const microClass: 'standard' | 'ojol' | 'slow_utility' | 'taxi' =
+      vClass === 'motor'
+        ? microRoll < 0.22
+          ? 'ojol'
+          : 'standard'
+        : vClass === 'car'
+          ? microRoll < 0.08
+            ? 'slow_utility'
+            : microRoll < 0.20
+              ? 'taxi'
+              : 'standard'
+          : 'standard';
+    const effSpeedFactor =
+      microClass === 'slow_utility'
+        ? Math.min(speedFactor, 0.44 + ctx.rng() * 0.14) // ~4.2–5.8 m/s slow pickup/gerobak feel
+        : microClass === 'ojol'
+          ? speedFactor * 1.04
+          : speedFactor;
+    // Free-arc apex bias (+ = wider toward left/curb, - = tighter toward inside)
+    const rawApex = (ctx.rng() - 0.5) * (vClass === 'motor' ? 0.9 : vClass === 'car' ? 0.6 : 0.4);
+    const turnApexBias = turn === 'left' ? Math.max(-0.18, Math.min(0.45, rawApex + 0.12)) : rawApex;
 
     ctx.vehicles.push({
       id: ctx.nextId(),
@@ -432,8 +462,8 @@ export function trySpawnOneInSim(ctx: SpawnContext, vClass: VehicleClass): boole
       targetLateralOffset: lateralOffset,
       lateralVelocity: 0,
       steerAngle: 0,
-      speedFactor,
-      accelFactor,
+      speedFactor: effSpeedFactor,
+      accelFactor: microClass === 'slow_utility' ? accelFactor * 0.72 : accelFactor,
       profile,
       archetype,
       tailgatePressure: 0,
@@ -503,6 +533,26 @@ export function trySpawnOneInSim(ctx: SpawnContext, vClass: VehicleClass): boole
       earlyStartActive: false,
       straddleOffset: 0,
       hazardAvoidOffset: 0,
+      microClass,
+      turnApexBias,
+      avoidSpringOffset: 0,
+      avoidSpringVel: 0,
+      startleTimer: 0,
+      startlePhase: 0,
+      startleCooldown: 0,
+      swarmLeaderId: undefined,
+      shoulderSneakActive: false,
+      cutInChecked: false,
+      stickyBlinkerTimer: 0,
+      wrongBlinkerDone: false,
+      hazardActive: false,
+      dropOffState: 'none',
+      dropOffTimer: 0,
+      dropOffDone: false,
+      hornChainTimer: 0,
+      ojolPauseTimer: 0,
+      ojolPauseDone: false,
+      brakePumpPhase: ctx.rng() * Math.PI * 2,
       lockReason: 'Melaju Bebas',
       hasExitedIntersection: false,
       waitingTime: 0,
