@@ -377,7 +377,16 @@ export class TrafficSimulation {
   public clearIncidents(): void {
     this.incidents.clearIncidents();
     for (let i = 0; i < this.vehicles.length; i++) {
-      this.vehicles[i].inIncidentId = undefined;
+      const v = this.vehicles[i];
+      if (v.inIncidentId !== undefined) {
+        v.inIncidentId = undefined;
+        v.impactTimer = 0;
+        v.impactSpin = 0;
+        v.angularVel = 0;
+        const proj = projectPoseToPathProgress(v, v.path, v.distanceAlongPath);
+        v.distanceAlongPath = proj.distanceAlongPath;
+        v.lateralOffset = proj.lateralOffset;
+      }
     }
   }
 
@@ -798,8 +807,10 @@ export class TrafficSimulation {
         this.spawnEmergencyVehicle(dirAction.armId, 'ambulance');
         this.spawnEmergencyVehicle(undefined, 'fire');
       } else if (dirAction.kind === 'truck_breakdown') {
-        // Trigger a realistic breakdown hazard if a slow heavy truck is not already blocked
-        this.eventQueue.emit('director_event', 0, 0, 0.75, 'Truk Mogok!');
+        const inc = this.incidents.triggerBreakdown(this.vehicles, dirAction.armId);
+        if (inc) {
+          this.eventQueue.emit('director_event', inc.x, inc.y, 0.75, 'Truk Mogok!', inc.id, inc.vehicleIds[0]);
+        }
       }
     }
     if (this.eventDirector.isDownpourForced()) {
@@ -1508,7 +1519,12 @@ export class TrafficSimulation {
             this.eventQueue.emit('combo_break', contact.x, contact.y, 0.75, 'COMBO PUTUS');
           }
         },
-        this.rng
+        this.rng,
+        (released) => {
+          const proj = projectPoseToPathProgress(released, released.path, released.distanceAlongPath);
+          released.distanceAlongPath = proj.distanceAlongPath;
+          released.lateralOffset = proj.lateralOffset;
+        }
       );
       if (incRes.nearMissesThisTick > 0) {
         hadHazardThisTick = true;
@@ -1528,7 +1544,6 @@ export class TrafficSimulation {
     let anyActiveOncomingOvertaker = false;
     let emergencyVeh: SimVehicle | null = null;
     let activeDropOffs = 0;
-    let totalQueue = 0;
     for (const key in this.armQueueCache) {
       this.armQueueCache[key] = 0;
     }
@@ -1546,10 +1561,8 @@ export class TrafficSimulation {
       }
       if (veh.distanceAlongPath < veh.stopLineDist && veh.speed < QUEUE_SPEED_THRESHOLD) {
         this.armQueueCache[veh.originArm] = (this.armQueueCache[veh.originArm] ?? 0) + 1;
-        totalQueue += 1;
       }
     }
-    void totalQueue;
 
     // #9 Pak Ogah / Supeltas: activates in Flash mode (flashing amber / signals off)
     const shouldActivatePakOgah = this.signalMode === 'flash-yellow';
@@ -1594,8 +1607,11 @@ export class TrafficSimulation {
     for (const v of this.vehicles) {
       v.ttcMin = this.lastMinTtc.get(v.id);
       if (v.inIncidentId !== undefined) {
-        v.speed = 0;
-        v.lateralVelocity = 0;
+        // Keep v.speed intact while sliding so IncidentSystem owns post-collision deceleration
+        if ((v.impactTimer ?? 0) <= 0) {
+          v.speed = 0;
+          v.lateralVelocity = 0;
+        }
         v.lockReason = 'Insiden Aktif';
         v.blockerId = v.inIncidentId;
         this.boxReservation.releaseVehicle(v.id);
@@ -3330,9 +3346,8 @@ export class TrafficSimulation {
       stopLineClampDist,
     } of decisions) {
       if (v.inIncidentId !== undefined) {
-        // Post-collision vehicles with impactTimer > 0 continue sliding naturally inside IncidentSystem
+        // IncidentSystem drives post-collision slide; here only sync trailer & motorcycle lean
         if ((v.impactTimer ?? 0) > 0) {
-          stepBicycle2D(v, 0, -Math.max(3.5, 5.5 * mu), dt, mu);
           updateArticulatedTrailer(v, articulationEnabled, dt);
           updateMotorcycleLean(v, dt);
         }
@@ -3475,24 +3490,48 @@ export class TrafficSimulation {
         (Math.abs(v.lateralOffset) > lw * 0.35 || sameArmBlocked === false) &&
         (v.stuckTimer ?? 0) >= 12.0;
       if (hardBoxStall || hardExitWrongLaneStall) {
-        const nextDist = Math.max(v.distanceAlongPath + 2.0, v.exitLineDist + 1.5);
-        const safeDist = Math.min(v.totalPathLength - 0.5, nextDist);
-        const pt = v.path.sample(safeDist);
-        v.distanceAlongPath = safeDist;
-        v.lateralOffset = 0;
-        v.targetLateralOffset = 0;
-        v.x = pt.x;
-        v.y = pt.y;
-        v.heading = pt.heading;
-        v.vx = Math.cos(pt.heading) * 2.2;
-        v.vy = Math.sin(pt.heading) * 2.2;
-        v.speed = Math.max(v.speed, 2.2);
+        const baseDist = Math.max(v.distanceAlongPath + 2.0, v.exitLineDist + 1.5);
+        const maxSafeDist = v.totalPathLength - 0.5;
+        let chosenDist: number | null = null;
+        let chosenPt: { x: number; y: number; heading: number } | null = null;
+        for (let off = 0; off <= 7.5; off += 2.5) {
+          const candDist = Math.min(maxSafeDist, baseDist + off);
+          const candPt = v.path.sample(candDist);
+          const near = this.spatialHash.queryRadius(candPt.x, candPt.y, 7.0, this.queryBufB);
+          let blocked = false;
+          for (let k = 0; k < near.length; k++) {
+            const o = near[k];
+            if (o.id === v.id) continue;
+            const minSep = (v.length + o.length) * 0.45 + 0.4;
+            if (Math.hypot(o.x - candPt.x, o.y - candPt.y) < minSep) {
+              blocked = true;
+              break;
+            }
+          }
+          if (!blocked) {
+            chosenDist = candDist;
+            chosenPt = candPt;
+            break;
+          }
+          if (candDist >= maxSafeDist) break;
+        }
+        if (chosenDist !== null && chosenPt !== null) {
+          v.distanceAlongPath = chosenDist;
+          v.lateralOffset = 0;
+          v.targetLateralOffset = 0;
+          v.x = chosenPt.x;
+          v.y = chosenPt.y;
+          v.heading = chosenPt.heading;
+          v.vx = Math.cos(chosenPt.heading) * 2.2;
+          v.vy = Math.sin(chosenPt.heading) * 2.2;
+          v.speed = Math.max(v.speed, 2.2);
+          this.boxReservation.releaseVehicle(v.id);
+          this.deadlockResolvedCount += 1;
+        }
         v.stuckTimer = 0;
         v.boxWaitTime = 0;
         v.reverseAttempts = 0;
         v.lastRevStartDist = undefined;
-        this.boxReservation.releaseVehicle(v.id);
-        this.deadlockResolvedCount += 1;
       }
 
       if (!v.hasExitedIntersection && v.distanceAlongPath >= v.exitLineDist) {
@@ -3662,6 +3701,50 @@ export class TrafficSimulation {
     return this.vehicles.filter(
       (v) => v.originArm === armId && v.distanceAlongPath < v.stopLineDist && v.speed < QUEUE_SPEED_THRESHOLD
     ).length;
+  }
+
+  public getActiveQueueCount(): number {
+    return this.countQueue();
+  }
+
+  /**
+   * Zero-allocation pose sync for 60fps canvas rendering between throttled full snapshots.
+   * Returns false if the vehicle roster changed and a full getSnapshot() is needed.
+   */
+  public syncRenderSnapshot(snap: SimSnapshot): boolean {
+    const src = this.vehicles;
+    const dst = snap.vehicles;
+    if (src.length !== dst.length) return false;
+    for (let i = 0; i < src.length; i++) {
+      if (src[i].id !== dst[i].id) return false;
+    }
+    for (let i = 0; i < src.length; i++) {
+      const s = src[i];
+      const d = dst[i];
+      d.x = s.x;
+      d.y = s.y;
+      d.heading = s.heading;
+      d.prevX = s.prevX ?? s.x;
+      d.prevY = s.prevY ?? s.y;
+      d.prevHeading = s.prevHeading ?? s.heading;
+      d.speed = s.speed;
+      d.wheelAngle = s.wheelAngle ?? 0;
+      d.leanAngle = s.leanAngle ?? 0;
+      d.brakingHard = s.brakingHard;
+      d.brake = s.brake !== undefined ? +s.brake.toFixed(2) : undefined;
+      d.turnSignal = s.turnSignal;
+      d.hazardActive = Boolean(s.hazardActive);
+      d.trailerX = s.trailerX;
+      d.trailerY = s.trailerY;
+      d.trailerHeading = s.trailerHeading;
+      d.inIncidentId = s.inIncidentId;
+    }
+    snap.stats.simTime = this.simTime;
+    snap.stats.physicsAlpha = this.getPhysicsAlpha();
+    if (snap.pakOgah && this.pakOgah.active) {
+      snap.pakOgah.wavePhase = this.pakOgah.wavePhase;
+    }
+    return true;
   }
 
   public getSnapshot(): SimSnapshot {

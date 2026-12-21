@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test": "tsx src/engine/__tests__/test_sim.ts && tsx src/engine/__tests__/test_adaptive_and_export.ts && tsx src/engine/__tests__/test_v2_features.ts && tsx src/engine/__tests__/test_driver_intelligence.ts && tsx src/engine/__tests__/test_upgrades_12.ts"
+    "test": "tsx src/engine/__tests__/test_audit_fixes.ts && tsx src/engine/__tests__/test_sim.ts && tsx src/engine/__tests__/test_indonesia_gameplay.ts && tsx src/engine/__tests__/test_gameplay_physics.ts && tsx src/engine/__tests__/test_adaptive_and_export.ts && tsx src/engine/__tests__/test_v2_features.ts && tsx src/engine/__tests__/test_driver_intelligence.ts && tsx src/engine/__tests__/test_upgrades_12.ts",
+    "test:fast": "tsx src/engine/__tests__/test_audit_fixes.ts && tsx src/engine/__tests__/test_sim.ts && tsx src/engine/__tests__/test_indonesia_gameplay.ts && tsx src/engine/__tests__/test_gameplay_physics.ts"
   },
   "dependencies": {
     "lucide-react": "^0.469.0",

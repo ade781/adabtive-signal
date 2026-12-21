@@ -65,7 +65,7 @@ function runHeadless(
   for (let i = 1; i <= steps; i += 1) {
     sim.step(FIXED_DT);
     if (i % sampleEverySteps === 0 || i === steps) {
-      queueSum += sim.getSnapshot().stats.activeQueueCount;
+      queueSum += sim.getActiveQueueCount();
       queueSamples += 1;
     }
   }

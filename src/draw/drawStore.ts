@@ -243,18 +243,34 @@ export function isValidTopologyPayload(obj: unknown): obj is IntersectionTopolog
   if (!obj || typeof obj !== 'object') return false;
   const t = obj as Partial<IntersectionTopology>;
   if (!Array.isArray(t.arms) || t.arms.length < 3 || t.arms.length > 5) return false;
-  return t.arms.every(
-    (a) =>
-      a &&
-      typeof a.id === 'string' &&
-      a.id.length > 0 &&
-      Number.isFinite(a.angleDeg) &&
-      Number.isFinite(a.length) &&
-      Number.isFinite(a.inLanes) &&
-      Number.isFinite(a.outLanes) &&
-      Array.isArray(a.inLaneWidths) &&
-      Array.isArray(a.outLaneWidths)
-  );
+  const ids = new Set<string>();
+  return t.arms.every((a) => {
+    if (
+      !a ||
+      typeof a.id !== 'string' ||
+      a.id.length === 0 ||
+      ids.has(a.id) ||
+      !Number.isFinite(a.angleDeg) ||
+      !Number.isFinite(a.length) ||
+      a.length <= 0 ||
+      !Number.isInteger(a.inLanes) ||
+      a.inLanes < 1 ||
+      a.inLanes > 4 ||
+      !Number.isInteger(a.outLanes) ||
+      a.outLanes < 1 ||
+      a.outLanes > 4 ||
+      !Array.isArray(a.inLaneWidths) ||
+      a.inLaneWidths.length !== a.inLanes ||
+      !a.inLaneWidths.every((w) => Number.isFinite(w) && w > 0) ||
+      !Array.isArray(a.outLaneWidths) ||
+      a.outLaneWidths.length !== a.outLanes ||
+      !a.outLaneWidths.every((w) => Number.isFinite(w) && w > 0)
+    ) {
+      return false;
+    }
+    ids.add(a.id);
+    return true;
+  });
 }
 
 export function loadSavedTopologies(): IntersectionTopology[] {

@@ -116,6 +116,69 @@ export class IncidentSystem {
   public clearIncidents(): void {
     this.incidents.length = 0;
     this.activeIncidentIds.clear();
+    this.pairCooldownExpiry.clear();
+    this.pairCollisionCooldown.clear();
+  }
+
+  private createBreakdownIncident(v: SimVehicle): IncidentEvent {
+    const inc: IncidentEvent = {
+      id: this.nextId++,
+      x: v.x,
+      y: v.y,
+      heading: v.heading,
+      armId: v.originArm,
+      vehicleIds: [v.id],
+      severity: 'breakdown',
+      remainingSec: INCIDENT_MIN_DURATION + 2.0,
+      radius: Math.max(effClearanceWidth(v) * 0.65, 1.4),
+      resolved: false,
+    };
+    this.incidents.push(inc);
+    this.activeIncidentIds.add(inc.id);
+    this.incidentCount++;
+    v.inIncidentId = inc.id;
+    v.speed = 0;
+    v.lateralVelocity = 0;
+    v.impactTimer = 0;
+    v.impactSpin = 0;
+    if (v.vx !== undefined) v.vx = 0;
+    if (v.vy !== undefined) v.vy = 0;
+    return inc;
+  }
+
+  /**
+   * Triggers a breakdown incident on an eligible vehicle (prefers heavy trucks on `armId`).
+   */
+  public triggerBreakdown(vehicles: SimVehicle[], armId?: string): IncidentEvent | null {
+    if (this.incidents.length >= MAX_ACTIVE_INCIDENTS || vehicles.length === 0) return null;
+    const isEligible = (v: SimVehicle) =>
+      v.inIncidentId === undefined &&
+      !v.isEmergency &&
+      v.distanceAlongPath >= 12 &&
+      v.distanceAlongPath <= v.stopLineDist - 12 &&
+      v.speed <= 7.0;
+
+    let target: SimVehicle | null = null;
+    if (armId) {
+      for (let i = 0; i < vehicles.length; i++) {
+        const v = vehicles[i];
+        if (v.vClass === 'heavy' && v.originArm === armId && isEligible(v)) {
+          target = v;
+          break;
+        }
+      }
+    }
+    if (!target) {
+      for (let i = 0; i < vehicles.length; i++) {
+        const v = vehicles[i];
+        if (v.vClass === 'heavy' && isEligible(v)) {
+          target = v;
+          break;
+        }
+      }
+    }
+    if (!target) return null;
+    return this.createBreakdownIncident(target);
   }
 
   public getNearMissCount(): number {
@@ -175,7 +238,8 @@ export class IncidentSystem {
       incident: IncidentEvent,
       contact: { x: number; y: number; impactSpeed: number }
     ) => void,
-    rng?: () => number
+    rng?: () => number,
+    onIncidentReleased?: (v: SimVehicle) => void
   ): IncidentStepResult {
     this.minTtcByVehicle.clear();
     this.stepResult.nearMissesThisTick = 0;
@@ -265,6 +329,7 @@ export class IncidentSystem {
         v.impactTimer = 0;
         v.impactSpin = 0;
         v.angularVel = 0;
+        if (onIncidentReleased) onIncidentReleased(v);
       }
     }
 
@@ -515,28 +580,7 @@ export class IncidentSystem {
             ) {
               continue;
             }
-            const inc: IncidentEvent = {
-              id: this.nextId++,
-              x: v.x,
-              y: v.y,
-              heading: v.heading,
-              armId: v.originArm,
-              vehicleIds: [v.id],
-              severity: 'breakdown',
-              remainingSec: INCIDENT_MIN_DURATION + 2.0,
-              radius: Math.max(effClearanceWidth(v) * 0.65, 1.4),
-              resolved: false,
-            };
-            this.incidents.push(inc);
-            this.activeIncidentIds.add(inc.id);
-            this.incidentCount++;
-            v.inIncidentId = inc.id;
-            v.speed = 0;
-            v.lateralVelocity = 0;
-            v.impactTimer = 0;
-            v.impactSpin = 0;
-            if (v.vx !== undefined) v.vx = 0;
-            if (v.vy !== undefined) v.vy = 0;
+            this.createBreakdownIncident(v);
             this.breakdownCooldown = BREAKDOWN_COOLDOWN_SEC;
             break;
           }

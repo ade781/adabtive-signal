@@ -56,6 +56,7 @@ export class SpatialHashGrid {
 
   public queryRadius(x: number, y: number, radius: number, out: SimVehicle[] = []): SimVehicle[] {
     out.length = 0;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(radius) || radius < 0) return out;
     const r2 = radius * radius;
     const all = this.allVehicles;
     if (all.length <= 28) {

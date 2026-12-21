@@ -52,8 +52,28 @@ export const DrawWorkspace: React.FC<DrawWorkspaceProps> = ({ initialTopology, o
   const [viewportState, setViewportState] = useState({ zoom: 1, pan: { x: 0, y: 0 } });
   const [savedTopologies, setSavedTopologies] = useState<IntersectionTopology[]>(() => loadSavedTopologies());
   const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
   const [activeDragModule, setActiveDragModule] = useState<DrawModuleKind | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const showNotice = useCallback((msg: string, ms = 2500) => {
+    setNotice(msg);
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      setNotice(null);
+      noticeTimerRef.current = null;
+    }, ms);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const pushTopology = useCallback((next: IntersectionTopology, recordHistory = true) => {
     setTopology((prev) => {
@@ -122,10 +142,9 @@ export const DrawWorkspace: React.FC<DrawWorkspaceProps> = ({ initialTopology, o
       pushTopology(cloned, true);
       setSelectedArmId(cloned.arms[0]?.id ?? null);
       setViewportState({ zoom: 1, pan: { x: 0, y: 0 } });
-      setNotice(`Blueprint "${bp.label}" dimuat.`);
-      window.setTimeout(() => setNotice(null), 2500);
+      showNotice(`Blueprint "${bp.label}" dimuat.`);
     },
-    [pushTopology]
+    [pushTopology, showNotice]
   );
 
   const handleArmAngleDrag = useCallback(
@@ -162,8 +181,7 @@ export const DrawWorkspace: React.FC<DrawWorkspaceProps> = ({ initialTopology, o
   const handleSaveLocal = () => {
     const res = saveTopologyLocal(topology);
     setSavedTopologies(res.items);
-    setNotice(res.ok ? 'Peta tersimpan di browser (localStorage).' : 'Gagal menyimpan: memori browser penuh.');
-    window.setTimeout(() => setNotice(null), 2500);
+    showNotice(res.ok ? 'Peta tersimpan di browser (localStorage).' : 'Gagal menyimpan: memori browser penuh.');
   };
 
   const handleLoadSavedTopology = useCallback(
@@ -172,10 +190,9 @@ export const DrawWorkspace: React.FC<DrawWorkspaceProps> = ({ initialTopology, o
       pushTopology(cloned, true);
       setSelectedArmId(cloned.arms[0]?.id ?? null);
       setViewportState({ zoom: 1, pan: { x: 0, y: 0 } });
-      setNotice(`Peta tersimpan "${cloned.name}" dimuat.`);
-      window.setTimeout(() => setNotice(null), 2500);
+      showNotice(`Peta tersimpan "${cloned.name}" dimuat.`);
     },
-    [pushTopology]
+    [pushTopology, showNotice]
   );
 
   const handleDeleteSavedTopology = useCallback((id: string) => {
@@ -197,8 +214,7 @@ export const DrawWorkspace: React.FC<DrawWorkspaceProps> = ({ initialTopology, o
     if (!file) return;
     const reader = new FileReader();
     reader.onerror = () => {
-      setNotice('Gagal membaca file JSON peta.');
-      window.setTimeout(() => setNotice(null), 3000);
+      showNotice('Gagal membaca file JSON peta.', 3000);
     };
     reader.onload = () => {
       try {
@@ -206,15 +222,12 @@ export const DrawWorkspace: React.FC<DrawWorkspaceProps> = ({ initialTopology, o
         if (isValidTopologyPayload(parsed)) {
           pushTopology(rebuildPhases(parsed), true);
           setSelectedArmId(parsed.arms[0].id);
-          setNotice(`Peta "${parsed.name || 'Custom'}" berhasil dimuat.`);
-          window.setTimeout(() => setNotice(null), 2500);
+          showNotice(`Peta "${parsed.name || 'Custom'}" berhasil dimuat.`);
         } else {
-          setNotice('Format JSON peta tidak valid (harus memiliki 3–5 lengan lengkap).');
-          window.setTimeout(() => setNotice(null), 3000);
+          showNotice('Format JSON peta tidak valid (harus memiliki 3–5 lengan lengkap).', 3000);
         }
       } catch {
-        setNotice('File JSON peta tidak valid.');
-        window.setTimeout(() => setNotice(null), 3000);
+        showNotice('File JSON peta tidak valid.', 3000);
       }
     };
     reader.readAsText(file);

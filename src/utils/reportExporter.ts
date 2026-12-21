@@ -36,10 +36,29 @@ export function exportSimulationReportXlsx(snapshot: SimSnapshot): boolean {
     : `Fixed-Time (${phaseModeStr})`;
   const notes = `${config.scenarioNotes || 'Simulasi sistem Adaptive Signal'} | Mode: ${modeLabel} | Cuaca: ${weatherStr} | Disiplin: ${Math.round((config.driverDiscipline ?? 0.72) * 100)}% | Durasi: ${stats.simTime.toFixed(1)}s`;
 
-  const cycleTotalBase = (['north', 'east', 'south', 'west'] as const).reduce(
-    (sum, arm) => sum + getArmGreenDuration(config, arm) + config.yellowDuration + config.allRedDuration,
-    0
-  );
+  const cycleTotalBase =
+    config.customTopology?.phases && config.customTopology.phases.length > 0
+      ? config.customTopology.phases.reduce(
+          (sum, ph) =>
+            sum +
+            (ph.baseGreen ?? config.greenDuration) +
+            (ph.yellowDuration ?? config.yellowDuration) +
+            (ph.allRedDuration ?? config.allRedDuration),
+          0
+        )
+      : config.customTopology?.arms && config.customTopology.arms.length >= 3
+      ? config.customTopology.arms.reduce(
+          (sum, arm) =>
+            sum +
+            (arm.baseGreenDuration ?? config.greenDuration) +
+            config.yellowDuration +
+            config.allRedDuration,
+          0
+        )
+      : (['north', 'east', 'south', 'west'] as const).reduce(
+          (sum, arm) => sum + getArmGreenDuration(config, arm) + config.yellowDuration + config.allRedDuration,
+          0
+        );
 
   // Sheet 1: 1_Konfigurasi_Simpang (matching template-data-observasi-adaptive-signal.xlsx)
   const sheet1Rows: (string | number | null)[][] = [

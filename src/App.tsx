@@ -157,9 +157,13 @@ function AppContent() {
       }
 
       physicsAlphaRef.current = sim.getPhysicsAlpha();
-      snapshotRef.current = sim.getSnapshot();
 
-      if (now - lastUiSyncRef.current >= UI_THROTTLE_MS) {
+      const dueUiSync = now - lastUiSyncRef.current >= UI_THROTTLE_MS;
+      if (dueUiSync || !sim.syncRenderSnapshot(snapshotRef.current)) {
+        snapshotRef.current = sim.getSnapshot();
+      }
+
+      if (dueUiSync) {
         lastUiSyncRef.current = now;
         const snap = snapshotRef.current;
         setUiSnapshot(snap);

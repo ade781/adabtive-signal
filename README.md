@@ -30,7 +30,7 @@ Simulator persimpangan lalu lintas 4-arah berbasis web dengan aturan **lajur kir
 ## Tech Stack
 
 - **Frontend:** React 18, TypeScript, Vite 6
-- **Styling & Ikon:** Tailwind CSS, Lucide React, + 79 aset SVG kustom di `public/assets/`
+- **Styling & Ikon:** Tailwind CSS, Lucide React, + 58 aset SVG kustom di `public/assets/`
 - **Rendering:** HTML5 `<canvas>` 2D API (*offscreen static layer caching*)
 - **Simulation Engine:** Pure TypeScript (`src/engine/`) tanpa ketergantungan DOM
 
@@ -40,8 +40,7 @@ Simulator persimpangan lalu lintas 4-arah berbasis web dengan aturan **lajur kir
 
 ```text
 adabtive-signal/
-├── assets/                   # Sumber 79 aset SVG (vehicles, infra, road, city, ui)
-├── public/assets/            # Aset SVG statis yang disajikan oleh Vite
+├── public/assets/            # 58 aset SVG statis yang disajikan oleh Vite
 ├── docs/ui-concepts/         # Referensi mockup konsep UI awal
 ├── src/
 │   ├── engine/
