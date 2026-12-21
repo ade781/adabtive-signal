@@ -96,6 +96,7 @@ export const QuickSidebar: React.FC<QuickSidebarProps> = ({
           </label>
           <select
             id="quick-preset-select"
+            name="preset"
             value={activePresetId}
             onChange={(e) => {
               const found = SCENARIO_PRESETS.find((p) => p.id === e.target.value);
@@ -287,6 +288,7 @@ export const QuickSidebar: React.FC<QuickSidebarProps> = ({
             </label>
             <select
               id="quick-driver-mix"
+              name="driverMix"
               value={activeMixPreset}
               onChange={(e) => {
                 const key = e.target.value as Exclude<

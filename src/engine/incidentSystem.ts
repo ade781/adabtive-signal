@@ -19,7 +19,7 @@ const NEAR_MISS_PAIR_COOLDOWN = 3.5; // seconds per vehicle pair
 const MAX_ACTIVE_INCIDENTS = 2;
 const INCIDENT_MIN_DURATION = 10.0; // seconds
 const INCIDENT_MAX_DURATION = 14.0; // seconds
-const FENDER_BENDER_MIN_REL_SPEED = 3.2; // m/s (avoid false-positive low-speed shunts)
+const FENDER_BENDER_MIN_REL_SPEED = 3.8; // m/s (avoid false-positive low-speed shunts)
 const BREAKDOWN_COOLDOWN_SEC = 25.0;
 const INCIDENT_LOOKAHEAD_DIST = 24.0; // meters
 const POST_IMPACT_SLIDE_DECEL = 5.5; // m/s^2 locked-wheel slide friction
@@ -59,6 +59,7 @@ export class IncidentSystem {
   private incidents: IncidentEvent[] = [];
   private activeIncidentIds: Set<number> = new Set();
   private pairCooldownExpiry: Map<number, number> = new Map();
+  private pairCollisionCooldown: Map<number, number> = new Map();
   private minTtcByVehicle: Map<number, number> = new Map();
 
   private nextId = 1;
@@ -100,6 +101,7 @@ export class IncidentSystem {
     this.incidents.length = 0;
     this.activeIncidentIds.clear();
     this.pairCooldownExpiry.clear();
+    this.pairCollisionCooldown.clear();
     this.minTtcByVehicle.clear();
     this.snapshotBuf.length = 0;
     this.nextId = 1;
@@ -274,6 +276,9 @@ export class IncidentSystem {
       for (const [key, exp] of this.pairCooldownExpiry) {
         if (exp <= this.clockSec) this.pairCooldownExpiry.delete(key);
       }
+      for (const [key, exp] of this.pairCollisionCooldown) {
+        if (exp <= this.clockSec) this.pairCollisionCooldown.delete(key);
+      }
     }
 
     // 2. Pairwise swept TTC near-miss & 2D OBB/SAT collision scan (including active trailers)
@@ -336,8 +341,11 @@ export class IncidentSystem {
                   this.minTtcByVehicle.set(b.id, tStar);
                 }
 
-                // Meaningful aggressive near-miss (avoid steady parallel car-following spam)
-                const aggressiveConverge = headingDot < 0.78 || relSpeed > 2.2;
+                // Meaningful aggressive near-miss (avoid steady parallel car-following & slow crawl spam)
+                const aggressiveConverge =
+                  (a.speed > 2.0 || b.speed > 2.0) &&
+                  relSpeed >= 0.8 &&
+                  (headingDot < 0.78 || relSpeed > 2.2);
                 if (
                   aggressiveConverge &&
                   tStar < NEAR_MISS_TTC_THRESHOLD &&
@@ -357,7 +365,9 @@ export class IncidentSystem {
         }
 
         // Genuine high-speed 2D OBB/SAT collision check (vehicle-vehicle and trailer overlaps)
-        if (this.incidents.length < MAX_ACTIVE_INCIDENTS) {
+        const collPairKey = a.id * 1048576 + b.id;
+        const collExp = this.pairCollisionCooldown.get(collPairKey);
+        if (this.incidents.length < MAX_ACTIVE_INCIDENTS && (collExp === undefined || collExp <= this.clockSec)) {
           const isGenuineConflict =
             headingDot < 0.65 ||
             Boolean(a.willRunRed) ||
@@ -453,6 +463,7 @@ export class IncidentSystem {
             };
             this.incidents.push(inc);
             this.activeIncidentIds.add(inc.id);
+            this.pairCollisionCooldown.set(collPairKey, this.clockSec + dur + 15.0);
             this.incidentCount++;
 
             const rollA = rng ? rng() : this.nextFallbackRng();

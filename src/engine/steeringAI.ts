@@ -604,7 +604,7 @@ export function computePurePursuit2DSteer(
     v.distanceAlongPath > v.stopLineDist - 2.0 &&
     !v.hasExitedIntersection;
   const lookahead = inTightLeftTurn
-    ? Math.max(v.vClass === 'motor' ? 1.8 : v.vClass === 'heavy' ? 3.2 : 2.3, Math.min(4.2, rawLookahead * 0.68))
+    ? Math.max(v.vClass === 'motor' ? 1.8 : v.vClass === 'heavy' ? 2.6 : 2.3, Math.min(4.2, rawLookahead * 0.68))
     : Math.max(
         v.vClass === 'motor' ? 2.2 : v.vClass === 'heavy' ? 4.2 : 3.0,
         Math.min(18.0, rawLookahead * traits.lookaheadMult)
@@ -657,7 +657,7 @@ export function computePurePursuit2DSteer(
   const distToTarget = Math.hypot(localFwd, localRight);
 
   // Align with MAX_WHEEL_ANGLE (0.72 rad) in vehicleKinematics so tight LHT left turns stay in lane
-  const maxSteer = v.vClass === 'motor' ? 0.7 : v.vClass === 'car' ? 0.68 : 0.64;
+  const maxSteer = v.vClass === 'motor' ? 0.7 : v.vClass === 'car' ? 0.68 : 0.72;
   let desiredSteer = 0;
   if (distToTarget > 1e-3) {
     const effLd = Math.max(wheelbase * 0.85, distToTarget);

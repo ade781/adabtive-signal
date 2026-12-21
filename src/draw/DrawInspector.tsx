@@ -84,6 +84,8 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
           <label className="block">
             <span className="text-[11px] font-medium text-slate-600 block mb-1">Nama Peta Simpang</span>
             <input
+              id="draw-topology-name"
+              name="topologyName"
               type="text"
               value={topology.name}
               onChange={(e) => onUpdateTopologyMeta({ name: e.target.value })}
@@ -194,6 +196,8 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
               <label className="block">
                 <span className="text-[10px] font-medium text-slate-500 block mb-0.5">Nama Ruas Lengan</span>
                 <input
+                  id="draw-arm-label"
+                  name="armLabel"
                   type="text"
                   value={selectedArm.label}
                   onChange={(e) => onUpdateArm(selectedArm.id, { label: e.target.value })}

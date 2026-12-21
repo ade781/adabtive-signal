@@ -355,7 +355,7 @@ export function enforceParallelLateralSeparation(
       const armGeom = armsById[a.originArm];
       if (!armGeom) continue;
 
-      const roadMin = armGeom.halfMedian + 0.38;
+      const roadMin = armGeom.halfMedian + 0.45;
       const roadMax = armGeom.halfMedian + armGeom.inWidth - 0.38;
       if (roadMax <= roadMin + 0.1) continue;
 

@@ -150,7 +150,7 @@ function AppContent() {
       lastTime = now;
 
       const simDt = realDt * speed;
-      const subSteps = Math.max(1, Math.ceil(simDt / 0.04));
+      const subSteps = Math.min(5, Math.max(1, Math.ceil(simDt / 0.05)));
       const stepDt = simDt / subSteps;
       for (let i = 0; i < subSteps; i++) {
         sim.step(stepDt);

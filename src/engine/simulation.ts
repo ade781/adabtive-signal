@@ -2015,7 +2015,6 @@ export class TrafficSimulation {
         const minBoxHoldDist = (v.speed * v.speed) / (2 * effComfortDecel * 1.4);
         const holdForOccupiedBox =
           light === 'green' &&
-          this.phaseElapsed < 14.0 &&
           distToStop < 16.0 &&
           distToStop >= minBoxHoldDist &&
           this.isBoxOccupiedByConflictingArm(v.originArm);
@@ -2937,7 +2936,7 @@ export class TrafficSimulation {
             blockingLeader !== null &&
             blockingLeader.destArm === v.originArm);
         const deadlockedInBoxOrHeadOn =
-          ((v.boxWaitTime ?? 0) >= 2.1 || (v.stuckTimer ?? 0) >= 2.1) &&
+          ((v.boxWaitTime ?? 0) >= 2.6 || (v.stuckTimer ?? 0) >= 2.6) &&
           physicalGap < 0.85 &&
           blockingLeader !== null &&
           !blockingLeader.isReversing &&
@@ -2946,7 +2945,7 @@ export class TrafficSimulation {
             Boolean(blockingLeader.overtakeState && blockingLeader.overtakeState !== 'none')) &&
           negotiateDeadlockPriority(v, blockingLeader) === 'yield';
         const generalFreezeRecovery =
-          (v.stuckTimer ?? 0) >= 3.2 &&
+          (v.stuckTimer ?? 0) >= 3.8 &&
           !isQueuedBehindRed &&
           !(stoppingForSignal && (light === 'red' || light === 'yellow')) &&
           !(v.holdingYellowBox && (v.stuckTimer ?? 0) < 5.0) &&
@@ -2985,7 +2984,7 @@ export class TrafficSimulation {
           const backedUpDist = (v.lastRevStartDist ?? v.distanceAlongPath) - v.distanceAlongPath;
           v.isReversing = false;
           v.reverseTimer = 0;
-          v.reverseCooldown = 2.6;
+          v.reverseCooldown = 3.6;
           nextSpeed = 0;
           v.prevAccel = 0;
           v.brakingHard = false;
@@ -3125,11 +3124,22 @@ export class TrafficSimulation {
         }
       }
 
+      // Auto-recenter exiting vehicles toward legal lane center so they never hug the centerline
+      if (
+        v.hasExitedIntersection &&
+        !v.isReversing &&
+        !v.isPlayerControlled &&
+        (!v.overtakeState || v.overtakeState === 'none') &&
+        Math.abs(v.targetLateralOffset) > 0.01
+      ) {
+        v.targetLateralOffset = 0;
+      }
+
       // Tier 3b In-Box Cooperative Creep & Deadlock Breaker: prevent permanent 0 m/s freeze inside the box
       const stalledExitWrongLane =
         v.hasExitedIntersection &&
         !v.isReversing &&
-        Math.abs(v.lateralOffset) > lw * 0.5 &&
+        (Math.abs(v.lateralOffset) > lw * 0.35 || blockingLeader?.originArm === v.destArm) &&
         (v.stuckTimer ?? 0) >= 2.0;
       if (stalledExitWrongLane) {
         v.targetLateralOffset = 0;
@@ -3259,8 +3269,13 @@ export class TrafficSimulation {
         v.stuckTimer = (v.stuckTimer ?? 0) + dt;
       } else if (v.speed >= 1.2 || realSignalStop || v.isReversing) {
         v.stuckTimer = 0;
-        if (v.speed >= 1.5) {
+        const madeRealProgress =
+          v.lastRevStartDist === undefined
+            ? v.speed >= 2.0
+            : v.distanceAlongPath - v.lastRevStartDist >= 3.0;
+        if (madeRealProgress) {
           v.reverseAttempts = 0;
+          v.lastRevStartDist = undefined;
         }
       }
 
@@ -3417,7 +3432,7 @@ export class TrafficSimulation {
             !v.hasExitedIntersection &&
             (((v.boxWaitTime ?? 0) >= 3.5 && physicalGap > 0.15 && !sameArmBlocked) ||
               (v.boxWaitTime ?? 0) >= 5.0)) ||
-          (v.hasExitedIntersection && Math.abs(v.lateralOffset) > lw * 0.5 && (v.stuckTimer ?? 0) >= 5.0);
+          (v.hasExitedIntersection && Math.abs(v.lateralOffset) > lw * 0.35 && (v.stuckTimer ?? 0) >= 5.0);
         let maxAdvance =
           hasBlockingLeader && Number.isFinite(physicalGap) && !inBoxCreepOverride
             ? Math.max(0, physicalGap + Math.max(0, physicalLeadSpeed) * dt - minBuffer)
@@ -3457,16 +3472,25 @@ export class TrafficSimulation {
         !v.isPlayerControlled &&
         v.inIncidentId === undefined &&
         v.hasExitedIntersection &&
-        Math.abs(v.lateralOffset) > lw * 0.5 &&
+        (Math.abs(v.lateralOffset) > lw * 0.35 || sameArmBlocked === false) &&
         (v.stuckTimer ?? 0) >= 12.0;
       if (hardBoxStall || hardExitWrongLaneStall) {
-        v.distanceAlongPath = Math.max(v.distanceAlongPath + 2.0, v.exitLineDist + 1.5);
+        const nextDist = Math.max(v.distanceAlongPath + 2.0, v.exitLineDist + 1.5);
+        const safeDist = Math.min(v.totalPathLength - 0.5, nextDist);
+        const pt = v.path.sample(safeDist);
+        v.distanceAlongPath = safeDist;
         v.lateralOffset = 0;
         v.targetLateralOffset = 0;
+        v.x = pt.x;
+        v.y = pt.y;
+        v.heading = pt.heading;
+        v.vx = Math.cos(pt.heading) * 2.2;
+        v.vy = Math.sin(pt.heading) * 2.2;
         v.speed = Math.max(v.speed, 2.2);
         v.stuckTimer = 0;
         v.boxWaitTime = 0;
         v.reverseAttempts = 0;
+        v.lastRevStartDist = undefined;
         this.boxReservation.releaseVehicle(v.id);
         this.deadlockResolvedCount += 1;
       }

@@ -495,9 +495,9 @@ export function evaluateMotorcycleCorridorTarget(
     v.turn === 'right' && v.distanceAlongPath >= v.stopLineDist - 14.0 && minLane === 0 ? 0.72 : 0.42
   );
   const minBound =
-    canCrossCenterHere && minLane === 0
+    canCrossCenterHere && minLane === 0 && v.overtakeState && v.overtakeState !== 'none'
       ? halfMedian - centerCrossDepth
-      : Math.max(halfMedian + rightTurnEdgePad, minLaneEdge + 0.42);
+      : Math.max(halfMedian + Math.max(0.45, rightTurnEdgePad), minLaneEdge + 0.42);
   const maxBound = canUseShoulder
     ? halfMedian + armInWidth + shoulderExtra - 0.38
     : Math.min(halfMedian + armInWidth - 0.42, maxLaneEdge - 0.42);
