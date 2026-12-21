@@ -413,16 +413,16 @@ export function trySpawnOneInSim(ctx: SpawnContext, vClass: VehicleClass): boole
     const discImp = Math.max(0.25, 1.35 - discipline.discipline);
     const blinkerRoll = ctx.rng();
     const wrongProb = 0.025 * discImp;
-    const stickyProb = 0.045;
+    const stickyProb = 0.12;
     const blinkerBehavior: 'normal' | 'late' | 'forget' | 'wrong' | 'sticky' =
       blinkerRoll < wrongProb
         ? 'wrong'
-        : blinkerRoll < wrongProb + traits.forgetBlinkerProb * discImp
-          ? 'forget'
-          : blinkerRoll < wrongProb + (traits.forgetBlinkerProb + traits.lateBlinkerProb) * discImp
-            ? 'late'
-            : blinkerRoll < wrongProb + (traits.forgetBlinkerProb + traits.lateBlinkerProb) * discImp + stickyProb
-              ? 'sticky'
+        : blinkerRoll < wrongProb + stickyProb
+          ? 'sticky'
+          : blinkerRoll < wrongProb + stickyProb + traits.forgetBlinkerProb * discImp
+            ? 'forget'
+            : blinkerRoll < wrongProb + stickyProb + (traits.forgetBlinkerProb + traits.lateBlinkerProb) * discImp
+              ? 'late'
               : 'normal';
 
     // Local micro-classes (strictly no angkot)

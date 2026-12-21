@@ -253,7 +253,9 @@ export class VfxSystem {
         case 'near_miss':
         case 'ped_near_miss': {
           this.spawnParticle('ring', ev.x, ev.y, 0, 0, 1.15 + intensity * 0.65, 0.5, '#F59E0B');
-          this.spawnPopup(ev.x, ev.y - 0.9, ev.label ?? 'NYARIS!', '#F59E0B', 1.3);
+          // Offset popup upward when near origin so Pak Ogah at (0,0) stays clearly visible
+          const yOff = Math.hypot(ev.x, ev.y) < 3.0 ? -6.5 : -1.2;
+          this.spawnPopup(ev.x, ev.y + yOff, ev.label ?? 'NYARIS!', '#F59E0B', 1.3);
           break;
         }
 

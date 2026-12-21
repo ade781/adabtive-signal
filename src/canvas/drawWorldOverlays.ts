@@ -943,38 +943,60 @@ export function drawPakOgah(ctx: CanvasRenderingContext2D, p: PakOgahState): voi
   if (!p.active) return;
   ctx.save();
   ctx.translate(p.x, p.y);
+
+  // Outer high-contrast safety halo for overview zoom visibility
+  ctx.fillStyle = p.switching ? 'rgba(245, 158, 11, 0.22)' : 'rgba(16, 185, 129, 0.20)';
+  ctx.beginPath();
+  ctx.arc(0, 0, 1.85, 0, Math.PI * 2);
+  ctx.fill();
+
   const angle = p.allowAxis === 'NS' ? 0 : Math.PI * 0.5;
+  ctx.save();
   ctx.rotate(angle);
 
   // Pulsing ground control ring
-  ctx.strokeStyle = p.switching ? 'rgba(245, 158, 11, 0.7)' : 'rgba(16, 185, 129, 0.65)';
-  ctx.lineWidth = 0.14;
+  ctx.strokeStyle = p.switching ? '#F59E0B' : '#10B981';
+  ctx.lineWidth = 0.22;
   ctx.beginPath();
-  ctx.arc(0, 0, 1.05, 0, Math.PI * 2);
+  ctx.arc(0, 0, 1.35, 0, Math.PI * 2);
   ctx.stroke();
 
   // Animated waving arm holding baton
-  const wave = Math.sin(p.wavePhase) * 0.45;
+  const wave = Math.sin(p.wavePhase) * 0.55;
   ctx.strokeStyle = p.switching ? '#EF4444' : '#F97316';
-  ctx.lineWidth = 0.18;
+  ctx.lineWidth = 0.26;
   ctx.lineCap = 'round';
   ctx.beginPath();
-  ctx.moveTo(0.25, 0);
-  ctx.lineTo(0.85, wave);
+  ctx.moveTo(0.3, 0);
+  ctx.lineTo(1.25, wave);
   ctx.stroke();
 
   // High-vis orange vest torso + head
   ctx.fillStyle = '#F97316';
   ctx.beginPath();
-  ctx.arc(0, 0, 0.42, 0, Math.PI * 2);
+  ctx.arc(0, 0, 0.62, 0, Math.PI * 2);
   ctx.fill();
   ctx.strokeStyle = '#FEF08A';
-  ctx.lineWidth = 0.08;
+  ctx.lineWidth = 0.14;
   ctx.stroke();
 
   ctx.fillStyle = '#0F172A';
   ctx.beginPath();
-  ctx.arc(0, 0, 0.2, 0, Math.PI * 2);
+  ctx.arc(0, 0, 0.28, 0, Math.PI * 2);
   ctx.fill();
+  ctx.restore();
+
+  // Upright mini axis badge (NS / EW / WAIT)
+  ctx.font = '700 0.72px "JetBrains Mono", monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const label = p.switching ? 'WAIT' : p.allowAxis;
+  ctx.fillStyle = '#0F172A';
+  ctx.beginPath();
+  ctx.roundRect(-1.15, -2.65, 2.3, 0.95, 0.3);
+  ctx.fill();
+  ctx.fillStyle = p.switching ? '#FBBF24' : '#34D399';
+  ctx.fillText(label, 0, -2.16);
+
   ctx.restore();
 }

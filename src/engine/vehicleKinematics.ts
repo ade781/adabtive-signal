@@ -244,13 +244,13 @@ export function updateMotorcycleLean(
   const aLatVel = latVel * 3.2;
   const rawTarget = Math.atan((aLatSteer + aLatVel) / GRAVITY);
 
-  // Subtle low-speed balance wobble (0.2..3.0 m/s) so creeping bikes feel alive, not rail-gliding.
+  // Noticeable low-speed balance wobble (0.2..2.8 m/s) so creeping bikes feel alive, not rail-gliding.
   let wobbleLean = 0;
-  if (speed >= 0.2 && speed < 3.2) {
-    const phase = (v.wobblePhase ?? 0) + clampedDt * (3.8 + speed * 0.9);
+  if (speed >= 0.2 && speed < 2.8) {
+    const phase = (v.wobblePhase ?? 0) + clampedDt * (4.4 + speed * 1.15);
     v.wobblePhase = phase > TWO_PI ? phase - TWO_PI : phase;
-    const amp = (1 - Math.abs(speed - 1.3) / 1.9);
-    wobbleLean = Math.sin(phase) * 0.055 * clamp(amp, 0, 1);
+    const amp = 1 - Math.abs(speed - 1.25) / 1.55;
+    wobbleLean = Math.sin(phase) * 0.082 * clamp(amp, 0, 1);
   }
 
   // Subtle ready-to-launch lean tilt when angled in red-light fan-out staging.

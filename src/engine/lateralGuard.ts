@@ -338,7 +338,8 @@ export function enforceParallelLateralSeparation(
   armsById: Record<string, CompiledArmGeometry>,
   spatialHash: SpatialHashGrid,
   queryBuf: SimVehicle[],
-  maxPushPerStep = 0.1
+  maxPushPerStep = 0.1,
+  allowPoseResample = true
 ): void {
   if (vehicles.length < 2) return;
 
@@ -349,7 +350,7 @@ export function enforceParallelLateralSeparation(
     for (let i = 0; i < vehicles.length; i++) {
       const a = vehicles[i];
       if (a.isSlipLane || a.isUTurn || a.isReversing) continue;
-      if (a.distanceAlongPath >= a.stopLineDist - 0.25) continue;
+      if (a.distanceAlongPath >= a.stopLineDist - 0.05) continue;
 
       const armGeom = armsById[a.originArm];
       if (!armGeom) continue;
@@ -368,7 +369,7 @@ export function enforceParallelLateralSeparation(
         const b = queryBuf[j];
         if (b.id <= a.id) continue;
         if (b.originArm !== a.originArm || b.isSlipLane || b.isUTurn || b.isReversing) continue;
-        if (b.distanceAlongPath >= b.stopLineDist - 0.25) continue;
+        if (b.distanceAlongPath >= b.stopLineDist - 0.05) continue;
 
         if (Math.abs(a.distanceAlongPath - b.distanceAlongPath) >= (a.length + b.length) * 0.5 * 0.88) {
           continue;
@@ -382,7 +383,7 @@ export function enforceParallelLateralSeparation(
           a.laneIndex !== b.laneIndex && laneCenters[a.laneIndex] !== undefined && laneCenters[b.laneIndex] !== undefined
             ? Math.abs((laneCenters[a.laneIndex] - laneCenters[b.laneIndex]) - (a.laneIndex - b.laneIndex) * lw)
             : 0;
-        const reqSep = (effWA + effClearanceWidth(b)) * 0.5 + 0.06 + centerSlack;
+        const reqSep = (effWA + effClearanceWidth(b)) * 0.5 + 0.12 + centerSlack;
         if (latSep >= reqSep) continue;
 
         const deficit = reqSep - latSep;
@@ -396,6 +397,35 @@ export function enforceParallelLateralSeparation(
 
         const roomA = aIsLower ? Math.max(0, latA - roadMin) : Math.max(0, roadMax - latA);
         const roomB = aIsLower ? Math.max(0, roadMax - latB) : Math.max(0, latB - roadMin);
+        // Clamp non-sneaking motors pushed outside narrow carriageway bounds back inside
+        const maxAllowedA = a.shoulderSneakActive ? roadMax + 0.45 : roadMax;
+        const maxAllowedB = b.shoulderSneakActive ? roadMax + 0.45 : roadMax;
+        if (latA > maxAllowedA && a.vClass === 'motor') {
+          const shift = Math.min(latA - maxAllowedA, 0.12);
+          a.lateralOffset -= shift;
+          if (allowPoseResample) {
+            resampleVehiclePose(a);
+          } else {
+            const sH = Math.sin(a.heading);
+            const cH = Math.cos(a.heading);
+            a.x -= sH * shift;
+            a.y += cH * shift;
+          }
+          anyAdjusted = true;
+        }
+        if (latB > maxAllowedB && b.vClass === 'motor') {
+          const shift = Math.min(latB - maxAllowedB, 0.12);
+          b.lateralOffset -= shift;
+          if (allowPoseResample) {
+            resampleVehiclePose(b);
+          } else {
+            const sH = Math.sin(b.heading);
+            const cH = Math.cos(b.heading);
+            b.x -= sH * shift;
+            b.y += cH * shift;
+          }
+          anyAdjusted = true;
+        }
 
         const wA = a.vClass === 'motor' ? 1.0 : a.vClass === 'car' ? 0.65 : 0.25;
         const wB = b.vClass === 'motor' ? 1.0 : b.vClass === 'car' ? 0.65 : 0.25;
@@ -421,7 +451,12 @@ export function enforceParallelLateralSeparation(
           if (Math.sign(a.lateralVelocity) !== Math.sign(shiftA)) {
             a.lateralVelocity = Number.isFinite(maxPushPerStep) ? a.lateralVelocity * 0.35 : 0;
           }
-          resampleVehiclePose(a);
+          if (allowPoseResample) {
+            resampleVehiclePose(a);
+          } else {
+            a.x += Math.sin(a.heading) * shiftA;
+            a.y -= Math.cos(a.heading) * shiftA;
+          }
           anyAdjusted = true;
         }
         if (Math.abs(shiftB) > 1e-5) {
@@ -429,7 +464,12 @@ export function enforceParallelLateralSeparation(
           if (Math.sign(b.lateralVelocity) !== Math.sign(shiftB)) {
             b.lateralVelocity = Number.isFinite(maxPushPerStep) ? b.lateralVelocity * 0.35 : 0;
           }
-          resampleVehiclePose(b);
+          if (allowPoseResample) {
+            resampleVehiclePose(b);
+          } else {
+            b.x += Math.sin(b.heading) * shiftB;
+            b.y -= Math.cos(b.heading) * shiftB;
+          }
           anyAdjusted = true;
         }
       }

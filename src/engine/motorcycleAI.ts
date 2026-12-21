@@ -414,8 +414,8 @@ export function evaluateMotorcycleCorridorTarget(
     };
   }
 
-  // Heavy rain suppresses tight fast weaving.
-  if (seepageScale < 0.45 && v.speed > 3.5) return null;
+  // Heavy rain suppresses tight fast weaving, while allowing slow cautious filtering.
+  if (seepageScale < 0.45 && v.speed > 5.0) return null;
 
   // Do not cascade into a second adjacent lane until physically settled inside the current lane
   const settlingLaneShift = Math.abs(v.lateralOffset) > armLw * 0.55;
@@ -626,16 +626,19 @@ export function evaluateMotorcycleCorridorTarget(
         } else if (other.longDiff > 0 && latOverlap) {
           const gap = other.longDiff - other.halfSumLen;
           if (needsMergeCheck) {
-            const creepingSlalom = v.speed < 3.0 && other.speed < 2.2;
+            const creepingSlalom = v.speed < 2.8 && other.speed < 2.2;
+            const slowRolling = v.speed < 6.0 && other.speed < 4.5;
             const minMergeGap =
               rhkActive && rhkComfortSpeed && other.speed < 1.5
-                ? Math.max(0.95, v.minGap + 0.2)
+                ? Math.max(0.85, v.minGap + 0.15)
                 : creepingSlalom
-                  ? Math.max(1.35, v.minGap + 0.45)
-                  : 4.1;
+                  ? Math.max(1.25, v.minGap + 0.4)
+                  : slowRolling
+                    ? 2.4
+                    : 3.6;
             if (
               gap < minMergeGap ||
-              (v.speed > other.speed + 1.5 && gap < (v.speed - other.speed) * 1.35)
+              (v.speed > other.speed + 1.8 && gap < (v.speed - other.speed) * 1.15)
             ) {
               clear = false;
               break;
@@ -684,16 +687,18 @@ export function evaluateMotorcycleCorridorTarget(
         if (other.isHeavy) {
           const edgeLatGap = Math.abs(cand - other.lat) - (myEffW + other.effW) * 0.5;
           const bumperLongGap = Math.abs(other.longDiff) - other.halfSumLen;
+          // Stopped trucks are much safer to slip past cautiously than moving/turning ones
+          const stoppedTruckRelax = other.speed < 1.2 && !other.isWideTurningHeavy ? 0.55 : 1.0;
 
           if (bumperLongGap <= 2.5 && edgeLatGap < 1.45) {
             const closeness = 1.0 - Math.max(0, edgeLatGap) / 1.45;
-            pinchPenalty += 5.5 + 8.5 * closeness;
+            pinchPenalty += (5.5 + 8.5 * closeness) * stoppedTruckRelax;
             if (other.lat < cand) heavyInnerPinch = true;
             else heavyOuterPinch = true;
           } else if (other.longDiff > 0 && bumperLongGap <= 16.0 && edgeLatGap < 1.45) {
             const closeness = 1.0 - Math.max(0, edgeLatGap) / 1.45;
             const distDecay = 1.0 - (bumperLongGap - 2.5) / 13.5;
-            pinchPenalty += (3.0 + 4.5 * closeness) * distDecay;
+            pinchPenalty += (3.0 + 4.5 * closeness) * distDecay * stoppedTruckRelax;
             if (bumperLongGap <= 8.0) {
               if (other.lat < cand) heavyInnerPinch = true;
               else heavyOuterPinch = true;
@@ -772,14 +777,14 @@ export function evaluateMotorcycleCorridorTarget(
     if (tandemStreamBonus > 0) {
       score += tandemStreamBonus;
     }
-    // Red-light fan-out bonus: encourage packing laterally into open side wings near stop line
-    if (rhkActive && distToStop < 11.0 && (frontRowBusy || secondRowBusy)) {
+    // Red-light fan-out bonus: pack organically into open side wings near stop line ("Semut RHK")
+    if (rhkActive && distToStop < 13.0 && (frontRowBusy || secondRowBusy)) {
       const wingSpread = Math.abs(cand - myLaneCenter);
-      score += Math.min(1.4, wingSpread * 0.65) * traits.rhkFrontBias;
+      score += Math.min(2.1, wingSpread * 0.95) * traits.rhkFrontBias;
     }
 
     if (Math.abs(cand - myGlobalLat) < 0.35) {
-      score += 0.8;
+      score += 0.55;
     }
 
     evalClear = clear;

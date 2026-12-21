@@ -277,19 +277,20 @@ export function evaluateGlosaAndPlatoonDischarge(
     const weatherScale = Math.min(1.12, reactionMult);
     headwayMult = Math.max(0.84, Math.min(1.0, baseTight * weatherScale));
     if (vSpeed < 2.8) {
-      launchBoostScale = 0.72 + 0.35 * (vSpeed / 2.8) + 0.08 * traits.riskTolerance;
+      // Smooth clutch-weighted ramp instead of abrupt launch spikes
+      launchBoostScale = 0.58 + 0.34 * (vSpeed / 2.8) + 0.08 * traits.riskTolerance;
     }
   } else if (
     light === 'red' &&
     blockingLeader !== null &&
     blockingLeader.originArm === v.originArm &&
-    safePhysicalGap > v.minGap + 0.45 &&
-    safePhysicalGap < 4.2 &&
-    vSpeed < 1.2
+    safePhysicalGap > v.minGap + (v.vClass === 'motor' ? 0.25 : 0.45) &&
+    safePhysicalGap < 4.5 &&
+    vSpeed < 1.35
   ) {
-    // Queue inching wave: gently roll forward into small opening gaps during red queue settling
-    desiredSpeedCap = Math.min(desiredSpeedCap, 1.35);
-    headwayMult = Math.min(headwayMult, 0.86);
+    // Queue inching wave: Indonesian riders creep gently into small opening gaps during red queue settling
+    desiredSpeedCap = Math.min(desiredSpeedCap, v.vClass === 'motor' ? 1.55 : 1.35);
+    headwayMult = Math.min(headwayMult, v.vClass === 'motor' ? 0.78 : 0.86);
   }
 
   return {

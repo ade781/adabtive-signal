@@ -105,8 +105,15 @@ export interface SimVehicle extends Vehicle {
   avoidSpringOffset?: number;    // 2nd-order S-curve lateral avoidance displacement
   avoidSpringVel?: number;       // lateral avoidance spring velocity
   startleTimer?: number;         // remaining startle reaction time
+  startleDuration?: number;      // total duration of current startle event
   startlePhase?: number;         // 0=none, 1=dead-time, 2=over-brake, 3=hesitate
   startleCooldown?: number;      // prevents repetitive startle loops
+  hornYieldOffset?: number;      // persistent lateral yield offset from horn stimulus
+  hornYieldTimer?: number;       // remaining duration of horn lateral yield
+  wanderOffset?: number;         // Ornstein-Uhlenbeck human steering imperfection offset
+  wanderTarget?: number;         // OU target drift
+  wanderTimer?: number;          // time until next OU target refresh
+  rhkStagger?: number;           // organic forward/back stop stagger inside RHK pocket (m)
   swarmLeaderId?: number;        // motorcycle swarm gap-following leader
   shoulderSneakActive?: boolean; // motor borrowing outer curb shoulder in dense jam
   cutInChecked?: boolean;        // 1-shot guard for last-second lane cut-in
@@ -169,38 +176,47 @@ export function assignReactionWave(
         rowIdx++;
       }
       const traits = getDriverTraits(v);
+      const jitterRoll = rng ? rng() : ((v.id * 2654435761) >>> 0) / 4294967296;
       const base =
         v.vClass === 'motor'
           ? rowIdx <= 1 && (traits.archetype === 'courier' || traits.archetype === 'hurried')
-            ? 0.025
-            : 0.04
+            ? 0.06 + jitterRoll * 0.08
+            : 0.1 + jitterRoll * 0.12
           : v.vClass === 'car'
-            ? 0.1
-            : 0.18;
+            ? 0.24 + jitterRoll * 0.14
+            : 0.42 + jitterRoll * 0.2;
+
+      // Per-row human launch stagger: real Indonesian queues peel off in waves, not linked train cars
+      const rowStep =
+        v.vClass === 'motor'
+          ? 0.12 + jitterRoll * 0.08
+          : v.vClass === 'car'
+            ? 0.26 + jitterRoll * 0.18
+            : 0.45 + jitterRoll * 0.25;
 
       // Ide #6: Red-Light Attention Drift vs Cross-Yellow RHK Launch Anticipation
       let driftExtra = 0;
       const redWait = v.redWaitTime ?? 0;
-      if (!v.isConnected && !v.rhkAnticipating && redWait >= 15.0 && traits.attentionDriftProb > 0.01) {
-        const driftRoll = rng ? rng() : ((v.id * 2654435761) >>> 0) / 4294967296;
+      if (!v.isConnected && !v.rhkAnticipating && redWait >= 12.0 && traits.attentionDriftProb > 0.01) {
+        const driftRoll = rng ? rng() : ((v.id * 2246822519) >>> 0) / 4294967296;
         if (driftRoll < traits.attentionDriftProb) {
-          const waitFactor = Math.min(1.0, (redWait - 15.0) / 30.0);
-          driftExtra = 0.18 + 0.17 * waitFactor;
+          const waitFactor = Math.min(1.0, (redWait - 12.0) / 28.0);
+          driftExtra = 0.28 + 0.35 * waitFactor;
         }
       }
 
       const antScale =
         v.rhkAnticipating && rowIdx <= 1 && traits.crossYellowAnticipation > 0.5
-          ? 0.35
+          ? 0.32
           : 1.0;
 
       const own =
-        ((base * traits.reactionScale * antScale + Math.min(5, rowIdx) * 0.04) * reactionMult) +
+        ((base * traits.reactionScale * antScale + Math.min(6, rowIdx) * rowStep * 0.55) * reactionMult) +
         driftExtra;
       v.reactionTimer =
         rowIdx === 0
           ? own
-          : Math.max(prev + (sameRowSideBySide ? 0 : 0.04 * reactionMult), own);
+          : Math.max(prev + (sameRowSideBySide ? 0.02 * jitterRoll : rowStep * reactionMult), own);
       v.redWaitTime = 0;
       v.rhkAnticipating = false;
       if (!sameRowSideBySide) {

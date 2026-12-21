@@ -307,8 +307,17 @@ export function evaluateMobilLaneChange(
     clearPendingLaneSignal(v);
     return false;
   }
-  // Cars normally need rolling speed, unless recovering from a mid-road stopped blocker or pre-sorting under MLC
-  const minSpeed = isMlcTrigger ? 0.4 : v.vClass === 'motor' ? 0.8 : 1.8;
+  // Cars normally need rolling speed, unless recovering from a mid-road stopped blocker,
+  // pre-sorting under MLC, or undertaking a right-turner / slow heavy vehicle on the left
+  const undertakingTrigger =
+    isOnApproach &&
+    v.turn === 'straight' &&
+    blockingLeader !== null &&
+    (blockingLeader.turn === 'right' ||
+      blockingLeader.turnSignalActive === 'right' ||
+      blockingLeader.vClass === 'heavy') &&
+    curLane < laneCount - 1;
+  const minSpeed = isMlcTrigger || undertakingTrigger ? 0.6 : v.vClass === 'motor' ? 0.8 : 1.8;
   if (!isMidRoadStuck && v.speed < minSpeed) {
     clearPendingLaneSignal(v);
     return false;
@@ -399,6 +408,20 @@ export function evaluateMobilLaneChange(
     // Toledo MLC rising utility incentive toward designated turn lane
     if (candLane === mlcTargetLane) {
       incentive += 2.0 + 3.2 * (1 - Math.min(1, Math.max(0, distToStop) / Math.max(25, mlcHorizon)));
+    }
+
+    // LHT Indonesian undertaking: passing smoothly on the left (curLane + 1) past slow/right-turning/heavy traffic
+    if (
+      isOnApproach &&
+      v.turn === 'straight' &&
+      candLane === curLane + 1 &&
+      blockingLeader !== null &&
+      nearestGap < 22.0 &&
+      (blockingLeader.turn === 'right' ||
+        blockingLeader.turnSignalActive === 'right' ||
+        (blockingLeader.vClass === 'heavy' && blockingLeader.speed < desiredV - 1.2))
+    ) {
+      incentive += blockingLeader.speed < 2.0 ? 1.45 : 0.75;
     }
 
     if (incentive > accelThreshold && incentive > bestScore) {

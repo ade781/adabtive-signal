@@ -68,6 +68,7 @@ export interface SnapshotContext {
   yieldConflictCount: number;
   yellowBoxHoldCount: number;
   reverseRecoveryCount: number;
+  deadlockResolvedCount?: number;
   markingCrossCount: number;
   emergencyServedCount: number;
   emergencyPreemption: EmergencyPreemptionState;
@@ -340,6 +341,7 @@ export function buildSimSnapshot(ctx: SnapshotContext): SimSnapshot {
       yieldConflictCount: ctx.yieldConflictCount,
       yellowBoxHoldCount: ctx.yellowBoxHoldCount,
       reverseRecoveryCount: ctx.reverseRecoveryCount,
+      deadlockResolvedCount: ctx.deadlockResolvedCount ?? 0,
       markingCrossCount: ctx.markingCrossCount,
       nearMissCount,
       incidentCount,

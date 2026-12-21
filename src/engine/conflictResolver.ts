@@ -408,11 +408,11 @@ export function evaluatePriorityConflictYield(
       if (otherRear > otherConflictS + 1.8) continue;
       if (isOccludedByHeavyVehicle(v, other, nearby)) continue;
 
-      // Ignore stopped opposing vehicle far behind stop line on red (or deadlocked)
+      // Ignore stopped opposing vehicle far behind stop line on red (or deadlocked after 1.6s)
       const distOtherToConflict = otherConflictS - otherFront;
       if (distOtherToConflict > 46) continue;
       if (other.speed < 0.4 && distOtherToConflict > 6.0) continue;
-      if (boxWait > 3.2 && other.speed < 0.35 && distOtherToConflict > 2.5) continue;
+      if (boxWait > 1.6 && other.speed < 0.4 && distOtherToConflict > 2.2) continue;
 
       // Project opponent arrival using current velocity and smooth deceleration intent
       const oppDecelerating = Boolean(other.brakingHard) || (other.prevAccel ?? 0) < -1.0;
@@ -451,7 +451,9 @@ export function evaluatePriorityConflictYield(
     return {
       shouldYield: true,
       yieldGap: closestYieldGap,
-      speedCap: shouldInch ? Math.max(0.55, Math.min(1.0, 0.5 + 0.45 * vTraits.inchingAssertiveness)) : 6.2,
+      speedCap: shouldInch
+        ? Math.max(0.65, Math.min(1.4, 0.6 + 0.65 * vTraits.inchingAssertiveness))
+        : 6.2,
       reason: 'opposing-straight',
       targetId: closestTargetId,
       inching: shouldInch,

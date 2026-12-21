@@ -206,6 +206,7 @@ export class TrafficSimulation {
   private yieldConflictCount = 0;
   private yellowBoxHoldCount = 0;
   private reverseRecoveryCount = 0;
+  private deadlockResolvedCount = 0;
   private markingCrossCount = 0;
   private archetypeStats: Record<DriverArchetype, ArchetypeStatAccumulator> = {
     defensive: { exited: 0, totalWait: 0, overtakes: 0, markingCrosses: 0, hardBrakes: 0, yieldsGiven: 0, yellowBoxHolds: 0, tailgateYields: 0, handshakes: 0, frustrationSum: 0, frustrationSamples: 0, speedSum: 0, speedSamples: 0 },
@@ -482,6 +483,7 @@ export class TrafficSimulation {
     this.yieldConflictCount = 0;
     this.yellowBoxHoldCount = 0;
     this.reverseRecoveryCount = 0;
+    this.deadlockResolvedCount = 0;
     this.markingCrossCount = 0;
     for (const arch of ARCHETYPE_ORDER) {
       const st = this.archetypeStats[arch];
@@ -1226,7 +1228,7 @@ export class TrafficSimulation {
     if (v.distanceAlongPath < v.stopLineDist - 2.0 && (light === 'green' || nearestGap > 2.2)) {
       let bestLead: SimVehicle | null = null;
       let bestFwd = 8.0;
-      const nearbySwarm = this.spatialHash.queryRadius(v.x, v.y, 10, this.queryBufB);
+      const nearbySwarm = this.queryBufA;
       for (let i = 0; i < nearbySwarm.length; i++) {
         const o = nearbySwarm[i];
         if (o.id === v.id || o.vClass !== 'motor' || o.originArm !== v.originArm) continue;
@@ -1255,6 +1257,7 @@ export class TrafficSimulation {
     const armQueue = this.armQueueCache[v.originArm] ?? 0;
     const sneakTraits = getDriverTraits(v);
     const eligibleSneak =
+      armGeom.inWidth >= 3.2 &&
       armQueue >= 8 &&
       v.speed < 1.5 &&
       v.distanceAlongPath > 8.0 &&
@@ -1311,7 +1314,9 @@ export class TrafficSimulation {
         target.tailgatePressure = Math.min(1, (target.tailgatePressure ?? 0) + 0.35 * atten);
         target.frustration = Math.min(1, (target.frustration ?? 0) + 0.08 * atten * tTraits.frustrationGrowMult);
         if (tTraits.hornYieldSens >= 0.45 && target.vClass !== 'heavy' && !target.isReversing) {
-          target.targetLateralOffset = Math.min(1.1, target.targetLateralOffset + 0.28 * tTraits.hornYieldSens * atten);
+          // Persistent horn yield channel so ambient lateral control cannot wipe it next tick
+          target.hornYieldOffset = Math.min(0.65, (target.hornYieldOffset ?? 0) + 0.28 * tTraits.hornYieldSens * atten);
+          target.hornYieldTimer = 1.4 + this.rng() * 0.8;
         } else if (
           i === 0 &&
           (tTraits.archetype === 'hurried' || tTraits.archetype === 'courier') &&
@@ -1647,7 +1652,30 @@ export class TrafficSimulation {
       if (v.stickyBlinkerTimer && v.stickyBlinkerTimer > 0) {
         v.stickyBlinkerTimer = Math.max(0, v.stickyBlinkerTimer - dt);
       }
-      // #4 Startle Response & Over-Braking when TTC suddenly drops below 1.35s
+      if (v.hornYieldTimer && v.hornYieldTimer > 0) {
+        v.hornYieldTimer = Math.max(0, v.hornYieldTimer - dt);
+        if (v.hornYieldTimer <= 0) {
+          v.hornYieldOffset = 0;
+        }
+      } else if (v.hornYieldOffset) {
+        v.hornYieldOffset *= Math.max(0, 1 - 3.5 * dt);
+        if (Math.abs(v.hornYieldOffset) < 0.005) v.hornYieldOffset = 0;
+      }
+      // Gentle Ornstein-Uhlenbeck human steering wander while cruising straight
+      if (v.speed > 2.2 && !v.isReversing && !v.hasExitedIntersection && v.turn === 'straight') {
+        v.wanderTimer = (v.wanderTimer ?? 0) - dt;
+        if ((v.wanderTimer ?? 0) <= 0) {
+          v.wanderTimer = 1.8 + this.rng() * 2.4;
+          const amp = v.vClass === 'motor' ? 0.14 : v.vClass === 'heavy' ? 0.07 : 0.11;
+          v.wanderTarget = (this.rng() * 2 - 1) * amp;
+        }
+        const wt = v.wanderTarget ?? 0;
+        v.wanderOffset = (v.wanderOffset ?? 0) + (wt - (v.wanderOffset ?? 0)) * Math.min(1, dt * 1.4);
+      } else if (v.wanderOffset) {
+        v.wanderOffset *= Math.max(0, 1 - 4.0 * dt);
+        if (Math.abs(v.wanderOffset) < 0.003) v.wanderOffset = 0;
+      }
+      // #4 Startle Response & proportional over-braking when TTC suddenly drops below 1.35s
       if (
         !v.isReversing &&
         !v.isEmergency &&
@@ -1658,15 +1686,18 @@ export class TrafficSimulation {
         (v.startleCooldown ?? 0) <= 0 &&
         (v.startleTimer ?? 0) <= 0
       ) {
-        v.startleTimer = 0.55 + this.rng() * 0.4;
+        const dur = 0.72 + this.rng() * 0.36;
+        v.startleDuration = dur;
+        v.startleTimer = dur;
         v.startlePhase = 1; // 1=dead-time, 2=over-brake, 3=hesitate
         v.startleCooldown = 6.0;
       }
       if ((v.startleTimer ?? 0) > 0) {
         v.startleTimer = Math.max(0, (v.startleTimer ?? 0) - dt);
-        const rem = v.startleTimer ?? 0;
-        if (rem > 0.65) v.startlePhase = 1;
-        else if (rem > 0.25) v.startlePhase = 2;
+        const dur = Math.max(0.2, v.startleDuration ?? 0.85);
+        const frac = 1 - (v.startleTimer ?? 0) / dur;
+        if (frac < 0.22) v.startlePhase = 1;
+        else if (frac < 0.62) v.startlePhase = 2;
         else v.startlePhase = 3;
       } else {
         v.startlePhase = 0;
@@ -1709,10 +1740,15 @@ export class TrafficSimulation {
         vTraits.earlyStartPropensity >= 0.14
           ? Math.min(1.15, (0.35 + vTraits.earlyStartPropensity * 1.1) * (1 - Math.min(1, Math.max(0, this.phaseRemaining) / 3.5)))
           : 0;
+      // Organic RHK forward/back stagger for packed motorcycles (no robotic flat line)
+      const rhkStagger =
+        v.vClass === 'motor' && armMotorBox && !v.isSlipLane
+          ? (v.rhkStagger ?? (v.rhkStagger = (((v.id * 97) % 100) / 100 - 0.5) * 0.5))
+          : 0;
       const effectiveStopDist =
         armMotorBox && v.vClass !== 'motor' && !v.isSlipLane && frontBumper <= rhkStopDist + 0.5
           ? rhkStopDist
-          : v.stopLineDist + creepBonus + dynamicPreCreep - stopSetback;
+          : v.stopLineDist + creepBonus + dynamicPreCreep + rhkStagger - stopSetback;
       const distToStop = effectiveStopDist - frontBumper;
       if (
         isAboutToTurnGreen &&
@@ -2034,13 +2070,19 @@ export class TrafficSimulation {
       // 3b. World-agent constraints: dual-side pedestrians, side friction, incidents, emergency pull-over, & box tile reservations
       if (!v.isSlipLane && (v.distanceAlongPath < v.stopLineDist + 0.5 || v.turn !== 'straight')) {
         const pedHit = this.pedestrians.findBlockingPedestrianMultiArm(v);
+        const insideBoxClearing = v.distanceAlongPath > v.stopLineDist + 0.5 && !v.hasExitedIntersection;
         if (pedHit && (!v.isEmergency || pedHit.dist < 3.5)) {
-          // Smooth IDM braking up to the zebra crossing (avoid speedCap=0 slamming from 20m away)
-          this.arbitrator.proposeValues('pedestrian', '', Math.max(0.1, pedHit.dist), 0, Infinity, pedHit.pedId, true);
-          if (pedHit.dist < nearestGap) {
-            nearestGap = Math.max(0.1, pedHit.dist);
-            leadSpeed = 0;
-            stoppingForSignal = true;
+          // Vehicles already clearing the box slow/crawl cautiously past exit zebra instead of deadlocking inside the box
+          if (insideBoxClearing && (v.boxWaitTime ?? 0) >= 2.2) {
+            this.arbitrator.proposeValues('pedestrian', '', Infinity, 1.35, 1.6, pedHit.pedId, false);
+          } else {
+            // Smooth IDM braking up to the zebra crossing (avoid speedCap=0 slamming from 20m away)
+            this.arbitrator.proposeValues('pedestrian', '', Math.max(0.1, pedHit.dist), 0, Infinity, pedHit.pedId, true);
+            if (pedHit.dist < nearestGap) {
+              nearestGap = Math.max(0.1, pedHit.dist);
+              leadSpeed = 0;
+              stoppingForSignal = true;
+            }
           }
           if (this.simTime - this.lastPelicanBeepTime > 1.8 && v.speed < 2.0) {
             this.lastPelicanBeepTime = this.simTime;
@@ -2048,6 +2090,9 @@ export class TrafficSimulation {
           }
         }
       }
+      let sideFrictionLatClaimed = false;
+      let emergencyLatClaimed = false;
+      let defensiveLatClaimed = false;
       if (v.distanceAlongPath < v.stopLineDist + 0.5 && !v.isSlipLane) {
 
         const sfHit = this.sideFriction.findBlockingZone(v, v.lateralOffset, lw, armGeom?.inLaneCenters);
@@ -2088,6 +2133,7 @@ export class TrafficSimulation {
               v.targetLateralOffset = shift;
               v.straddleOffset = shift;
             }
+            sideFrictionLatClaimed = true;
           }
         }
       }
@@ -2113,6 +2159,7 @@ export class TrafficSimulation {
           const availHalf = Math.max(0, (lw - effClearanceWidth(v)) * 0.5 - 0.1);
           if (v.laneIndex === emergencyVeh.laneIndex) {
             v.targetLateralOffset = Math.min(availHalf, Math.max(0.25, availHalf));
+            emergencyLatClaimed = true;
           }
           this.arbitrator.proposeValues('emergency-pullover', '', Infinity, desiredV, Math.min(desiredV, 3.2), emergencyVeh.id, false);
         }
@@ -2147,14 +2194,16 @@ export class TrafficSimulation {
             const effDecelBox = Math.max(0.8, v.comfortDecel * weather.comfortDecelMult);
             const minHoldBox = (v.speed * v.speed) / (2 * effDecelBox * 1.5);
             if (distToStop >= Math.max(0.15, minHoldBox * 0.5)) {
+              // Soft reservation hold: crawl up slowly until close to stop line instead of freezing far away
+              const hardHold = distToStop <= 1.6;
               this.arbitrator.proposeValues(
                 'box-reservation',
                 '',
                 Math.max(0.15, distToStop),
-                0,
-                0,
+                hardHold ? 0 : 1.1,
+                hardHold ? 0 : Math.min(2.6, 1.0 + distToStop * 0.25),
                 resv.blockerId,
-                true
+                hardHold
               );
               v.holdingYellowBox = true;
             }
@@ -2206,12 +2255,7 @@ export class TrafficSimulation {
         }
       }
 
-      const nearbyConflict = this.spatialHash.queryRadius(
-        v.x,
-        v.y,
-        Math.min(26, weather.sightDistance),
-        this.queryBufB
-      );
+      const nearbyConflict = nearbyA;
       const hasSwarmShield =
         v.vClass === 'motor' ? hasMotorSwarmPlatoonShield(v, '', nearbyConflict) : false;
 
@@ -2258,7 +2302,7 @@ export class TrafficSimulation {
           }
         }
       } else {
-        const nearbySvo = this.spatialHash.queryRadius(v.x, v.y, Math.min(28, weather.sightDistance), this.queryBufB);
+        const nearbySvo = nearbyA;
         const svoYield = evaluateSvoCourtesyYield(
           v,
           movSig,
@@ -2320,7 +2364,7 @@ export class TrafficSimulation {
       );
 
       if (!v.isReversing) {
-        const nearby2D = this.spatialHash.queryRadius(v.x, v.y, Math.min(24, weather.sightDistance), this.queryBufB);
+        const nearby2D = nearbyA;
         const pred2D = evaluatePredictiveConflict2D(v, nearby2D, weather, {
           minOffsetDelta: minGlobalBound - curGlobalEst,
           maxOffsetDelta: maxGlobalBound - curGlobalEst,
@@ -2340,6 +2384,7 @@ export class TrafficSimulation {
           if (defensive.defensiveShiftLeft > 0 && (!v.overtakeState || v.overtakeState === 'none')) {
             const maxShift = Math.max(0, lw * 0.5 - effClearanceWidth(v) * 0.5 - 0.15);
             v.targetLateralOffset = Math.min(maxShift, v.targetLateralOffset + defensive.defensiveShiftLeft * dt * 2.5);
+            defensiveLatClaimed = true;
           }
         }
       }
@@ -2351,7 +2396,7 @@ export class TrafficSimulation {
 
       if (v.vClass === 'heavy' && !v.isReversing) {
         const wasWide = v.wideSwingState === 'pre_swing' || v.wideSwingState === 'turning';
-        const nearbyHeavy = this.spatialHash.queryRadius(v.x, v.y, 18, this.queryBufB);
+        const nearbyHeavy = nearbyA;
         const wide = computeHeavyWideTurnTargetOffset(v, armGeom, nearbyHeavy, lw);
         v.wideSwingState = wide.state;
         if (wide.state !== 'none' || wasWide) {
@@ -2360,12 +2405,19 @@ export class TrafficSimulation {
       }
 
       // Ide #11 Defensive Flanking Cushion + Ide #10 Soft Straddling + Ide #13 Undivided-road curb/peek + Ide #12 Hazard Dodge
+      // Single priority gate: NEVER overwrite higher-priority sideFriction, emergency, defensive, wideSwing, or dropOff shifts!
+      const highPriorityLatClaimed =
+        sideFrictionLatClaimed ||
+        emergencyLatClaimed ||
+        defensiveLatClaimed ||
+        (v.dropOffState !== undefined && v.dropOffState !== 'none');
       if (
         v.vClass !== 'motor' &&
         !v.isReversing &&
         !v.isSlipLane &&
         !v.isUTurn &&
         !v.laneChangeDir &&
+        !highPriorityLatClaimed &&
         (!v.overtakeState || v.overtakeState === 'none') &&
         (v.wideSwingState === undefined || v.wideSwingState === 'none') &&
         v.distanceAlongPath < v.stopLineDist
@@ -2377,10 +2429,11 @@ export class TrafficSimulation {
             ? flankingAwaySign * Math.min(0.24, 0.16 * maxFlankingHazard * vTraits.flankingCushionMult)
             : 0;
         const hazardShift = v.hazardAvoidOffset ?? 0;
+        const hornShift = v.hornYieldOffset ?? 0;
         const desiredSubtleLat =
           distToStop > 5.0
-            ? Math.max(-availHalf, Math.min(availHalf, mapMod.undividedLateralShift + flankShift + hazardShift))
-            : hazardShift * 0.3;
+            ? Math.max(-availHalf, Math.min(availHalf, mapMod.undividedLateralShift + flankShift + hazardShift + hornShift))
+            : Math.max(-availHalf, Math.min(availHalf, hazardShift * 0.3 + hornShift * 0.5));
         if (Math.abs(desiredSubtleLat) > 1e-3 || Math.abs(v.targetLateralOffset) <= availHalf + 0.05) {
           v.targetLateralOffset = desiredSubtleLat;
         }
@@ -2402,8 +2455,12 @@ export class TrafficSimulation {
         if ((v.hazardAvoidOffset ?? 0) !== 0 && !isRhkPacking && v.speed > 1.5) {
           v.targetLateralOffset += v.hazardAvoidOffset! * 0.65;
         }
-        if (light === 'green') {
-          v.stagingAngle = (v.stagingAngle ?? 0) * Math.max(0, 1 - 6.0 * dt);
+        if ((v.hornYieldOffset ?? 0) !== 0 && !sideFrictionLatClaimed && !emergencyLatClaimed) {
+          v.targetLateralOffset += v.hornYieldOffset!;
+        }
+        // Peel-out: keep angled RHK staging heading briefly while launching so bikes curve naturally into flow
+        if (light === 'green' && v.speed > 1.6) {
+          v.stagingAngle = (v.stagingAngle ?? 0) * Math.max(0, 1 - 3.2 * dt);
         }
       }
 
@@ -2530,9 +2587,9 @@ export class TrafficSimulation {
           v.distanceAlongPath > v.stopLineDist - 34.0 &&
           v.distanceAlongPath < v.stopLineDist - 18.0 &&
           v.speed > 1.2 &&
-          (armGeom?.def.inLanes ?? 1) >= 2 &&
+          ((armGeom?.def.inLanes ?? 1) >= 2 || (armGeom?.inWidth ?? 0) >= 3.5) &&
           v.laneIndex === (armGeom?.def.inLanes ?? 1) - 1 &&
-          this.rng() < 0.0025 * (v.microClass === 'ojol' ? 1.3 : 1.0)
+          this.rng() < 0.0011 * (v.microClass === 'ojol' ? 1.35 : 1.0)
         ) {
           v.dropOffState = 'pull_in';
           v.dropOffTimer = 2.2 + this.rng() * 1.8;
@@ -2601,7 +2658,7 @@ export class TrafficSimulation {
             const oldCenter = armGeom?.inLaneCenters[oldLane] ?? getGlobalLat(oldLane, 0, lw);
             const newCenter = armGeom?.inLaneCenters[nextLane] ?? getGlobalLat(nextLane, 0, lw);
             const candGlobal = oldCenter + v.lateralOffset;
-            const nearbyCut = this.spatialHash.queryRadius(v.x, v.y, 12, this.queryBufB);
+            const nearbyCut = nearbyA;
             if (isLateralMoveSafeAgainstNeighbors(v, newCenter, candGlobal, lw, armGeom?.inLaneCenters, nearbyCut, dt, 0.25)) {
               v.laneIndex = nextLane;
               v.destLaneIndex = nextCompiled.destLane;
@@ -2635,15 +2692,22 @@ export class TrafficSimulation {
         }
       }
 
-      // #11 Dual Hazard Lights + early trailing caution when leader has hazard active
+      // #11 Dual Hazard Lights + early trailing caution for UNEXPECTED hazards only
+      // (avoid throttling green-light launches behind normal cars stopped in heavy rain!)
       v.hazardActive =
         Boolean(v.isReversing) ||
         v.overtakeState === 'abort' ||
         v.dropOffState === 'stopped' ||
         v.startlePhase === 2 ||
-        (weather.rainIntensity >= 0.6 && v.speed < 1.2 && !v.isEmergency);
-      if (blockingLeader?.hazardActive && Number.isFinite(nearestGap) && nearestGap < 18.0) {
-        desiredV = Math.min(desiredV, Math.max(2.2, v.speed * 0.85));
+        (weather.rainIntensity >= 0.6 && v.speed < 1.2 && !v.isEmergency && light !== 'red' && v.distanceAlongPath < v.stopLineDist - 4.0);
+      const leaderIsUnexpectedHazard =
+        blockingLeader !== null &&
+        (blockingLeader.dropOffState === 'stopped' ||
+          blockingLeader.inIncidentId !== undefined ||
+          blockingLeader.startlePhase === 2 ||
+          Boolean(blockingLeader.isReversing));
+      if (leaderIsUnexpectedHazard && Number.isFinite(nearestGap) && nearestGap < 16.0) {
+        desiredV = Math.min(desiredV, 5.5);
       }
 
       // #3 Asymmetric Avoidance S-Curve spring-damper for hazard/side-friction dodge
@@ -2661,11 +2725,11 @@ export class TrafficSimulation {
         v.hazardAvoidOffset = v.avoidSpringOffset;
       }
 
-      // #4 Apply startle over-brake / hesitation phase
+      // #4 Apply startle over-brake / hesitation phase (smooth gradual cap instead of sudden cliff drop)
       if (v.startlePhase === 2) {
-        desiredV *= 0.42;
+        desiredV = Math.min(desiredV, Math.max(2.2, v.speed * 0.78));
       } else if (v.startlePhase === 3) {
-        desiredV *= 0.72;
+        desiredV *= 0.84;
       }
 
       // 6b. GLOSA Green-End Anticipation, Platoon Start-up Discharge, Multi-Leader Shockwave & Zipper Give-Way
@@ -2696,7 +2760,7 @@ export class TrafficSimulation {
         isGlosaCoasting = glosa.isGlosaCoasting;
 
         // Cooperative Zipper Merge & Blinker Intent Pocket Opening
-        const nearbyZip = this.spatialHash.queryRadius(v.x, v.y, 16, this.queryBufB);
+        const nearbyZip = nearbyA;
         const zipper = evaluateZipperMergeGiveWay(v, nearbyZip, lw, weather, discipline);
         if (zipper.yieldGap < nearestGap) {
           nearestGap = zipper.yieldGap;
@@ -2788,7 +2852,7 @@ export class TrafficSimulation {
           Math.abs(steerStep.stepLat) >= Math.abs(latDiff)
             ? v.targetLateralOffset
             : nextLat + steerStep.stepLat;
-        const nearbyLat = this.spatialHash.queryRadius(v.x, v.y, 16, this.queryBufB);
+        const nearbyLat = nearbyA;
         const guarded = clampCandidateLateralStep(
           v,
           candLat,
@@ -2833,7 +2897,7 @@ export class TrafficSimulation {
         const myEffW = effClearanceWidth(v);
         const cosH = Math.cos(v.heading);
         const sinH = Math.sin(v.heading);
-        const nearbyRear = this.spatialHash.queryRadius(v.x, v.y, 14, this.queryBufB);
+        const nearbyRear = nearbyA;
         for (let i = 0; i < nearbyRear.length; i++) {
           const other = nearbyRear[i];
           if (other.id === v.id) continue;
@@ -3012,7 +3076,7 @@ export class TrafficSimulation {
           (effectiveLeadSpeed > 0.05 || nearestGap > minGap * 1.2) &&
           (rawAccel > 0 || nearestGap > minGap * 2.5);
         const launchBoost = canLaunch
-          ? effAccel * (0.78 * glosaLaunchBoostScale * (1 - v.speed / 2.8))
+          ? effAccel * (0.58 * glosaLaunchBoostScale * (1 - v.speed / 2.8))
           : -Infinity;
         const closeT = Number.isFinite(nearestGap) ? Math.max(0, Math.min(1, (20 - nearestGap) / 16)) : 0;
         const maxEmergencyDecel = (v.vClass === 'motor' ? 6.8 : 5.2) * weather.emergencyDecelMult;
@@ -3133,7 +3197,7 @@ export class TrafficSimulation {
         blockingLeader.originArm === v.originArm &&
         physicalGap < 9.0
       ) {
-        if (light === 'green' && blockingLeader.speed < 0.4 && blockingLeader.reactionTimer > 0.12 && vTraits.hornUseTendency > 0.25) {
+        if (light === 'green' && blockingLeader.speed < 0.4 && (blockingLeader.reactionTimer > 0.12 || blockingLeader.dropOffState === 'stopped') && vTraits.hornUseTendency > 0.25) {
           this.emitHornStimulus(v);
           v.hornCooldown = 2.6 + (1 - vTraits.hornUseTendency) * 2.5;
         } else if ((v.frustration ?? 0) > 0.72 && blockingLeader.speed < 1.5 && this.rng() < 0.04 * vTraits.hornUseTendency) {
@@ -3382,6 +3446,31 @@ export class TrafficSimulation {
         v.boxWaitTime = 0;
       }
 
+      // Tier C: absolute deadlock safety net (only after Tier A/B + reverse escalation exhausted)
+      const hardBoxStall =
+        !v.isPlayerControlled &&
+        v.inIncidentId === undefined &&
+        !v.hasExitedIntersection &&
+        v.distanceAlongPath + v.length * 0.5 > v.stopLineDist + 0.25 &&
+        (v.boxWaitTime ?? 0) >= 15.0;
+      const hardExitWrongLaneStall =
+        !v.isPlayerControlled &&
+        v.inIncidentId === undefined &&
+        v.hasExitedIntersection &&
+        Math.abs(v.lateralOffset) > lw * 0.5 &&
+        (v.stuckTimer ?? 0) >= 12.0;
+      if (hardBoxStall || hardExitWrongLaneStall) {
+        v.distanceAlongPath = Math.max(v.distanceAlongPath + 2.0, v.exitLineDist + 1.5);
+        v.lateralOffset = 0;
+        v.targetLateralOffset = 0;
+        v.speed = Math.max(v.speed, 2.2);
+        v.stuckTimer = 0;
+        v.boxWaitTime = 0;
+        v.reverseAttempts = 0;
+        this.boxReservation.releaseVehicle(v.id);
+        this.deadlockResolvedCount += 1;
+      }
+
       if (!v.hasExitedIntersection && v.distanceAlongPath >= v.exitLineDist) {
         v.hasExitedIntersection = true;
         if (v.blinkerBehavior === 'sticky' && v.turn !== 'straight') {
@@ -3449,20 +3538,26 @@ export class TrafficSimulation {
         }
 
         const pp = computePurePursuit2DSteer(v, v.path, nextLat + extraLatBuf, dt, weather);
-        const blendAx = Math.max(rawAx, ptRes.ax * 0.35 + rawAx * 0.65);
         const aiTargetSpeed = v.speed;
         v.speed = prevSpeed;
-        const kinRes = stepBicycle2D(v, pp.steerAngle, blendAx, dt, effMu);
+        // Let powertrain drive positive acceleration physically (clutch bite, gears, loadFactor);
+        // keep direct braking responsiveness when stopping urgently or near hazards
+        const physAx = rawAx >= 0 ? ptRes.ax : Math.min(ptRes.ax, rawAx * 0.85);
+        const kinRes = stepBicycle2D(v, pp.steerAngle, physAx, dt, effMu);
+        // Derive real lateral velocity from 2D world velocity so motorcycle lean & yaw match true motion
+        if (v.vx !== undefined && v.vy !== undefined) {
+          v.lateralVelocity = -v.vx * Math.sin(v.heading) + v.vy * Math.cos(v.heading);
+        }
 
-        // Smooth stop-line & emergency braking damper (no harsh snap except final 0.05 m/s creep settle)
-        if (clampToStopLine && aiTargetSpeed <= 0.08 && v.speed < 0.85) {
+        // Smooth stop-line & emergency braking damper (settle cleanly only in final creep band)
+        if (clampToStopLine && aiTargetSpeed <= 0.08 && v.speed < 0.35) {
           v.speed = Math.max(0, v.speed - Math.max(2.2, v.comfortDecel * 1.1) * dt);
           if (v.speed < 0.05) {
             v.speed = 0;
             v.vx = 0;
             v.vy = 0;
           }
-        } else if (v.speed > aiTargetSpeed + 0.3) {
+        } else if (v.speed > aiTargetSpeed + 0.35) {
           const decelClamp = Math.max(v.comfortDecel * 1.6, (v.speed - aiTargetSpeed) * 4.5);
           v.speed = Math.max(aiTargetSpeed, v.speed - decelClamp * dt);
           const sSign = v.isReversing ? -1 : 1;
@@ -3484,12 +3579,16 @@ export class TrafficSimulation {
           this.eventQueue.emit('brake_screech', v.x, v.y, Math.min(1, kinRes.slipRatio + 0.2), undefined, kinRes.slipRatio, v.id);
         }
 
-        // Read-only progress projection (prevents dual-integrator lateral tug-of-war!)
+        // Read-only progress projection (sync backward too if OBB separation pushed vehicle back)
         const proj = projectPoseToPathProgress(v, v.path, v.distanceAlongPath);
         if (Math.abs(proj.distanceAlongPath - v.distanceAlongPath) < 6.0) {
-          v.distanceAlongPath = v.isReversing
-            ? Math.min(v.distanceAlongPath, proj.distanceAlongPath)
-            : Math.max(v.distanceAlongPath, proj.distanceAlongPath);
+          if (v.isReversing) {
+            v.distanceAlongPath = Math.min(v.distanceAlongPath, proj.distanceAlongPath);
+          } else if (v.distanceAlongPath - proj.distanceAlongPath > 0.35) {
+            v.distanceAlongPath = proj.distanceAlongPath;
+          } else {
+            v.distanceAlongPath = Math.max(v.distanceAlongPath, proj.distanceAlongPath);
+          }
           if (!v.isPlayerControlled && !v.isReversing && Math.abs(proj.lateralOffset - v.lateralOffset) < 2.2) {
             v.lateralOffset = proj.lateralOffset;
           }
@@ -3523,7 +3622,9 @@ export class TrafficSimulation {
       lwDefault,
       this.compiledTopology.armsById,
       this.spatialHash,
-      this.queryBufB
+      this.queryBufB,
+      0.1,
+      this.config.physicsMode === 'legacy-rail'
     );
     // True 2D OBB/SAT separation across ALL zones (intersection box, exit legs, slip lanes, U-turns & trailer OBBs)
     resolveAllZoneOBBSeparation(this.vehicles, this.spatialHash, this.queryBufB, 0.14);
@@ -3565,6 +3666,7 @@ export class TrafficSimulation {
       yieldConflictCount: this.yieldConflictCount,
       yellowBoxHoldCount: this.yellowBoxHoldCount,
       reverseRecoveryCount: this.reverseRecoveryCount,
+      deadlockResolvedCount: this.deadlockResolvedCount,
       markingCrossCount: this.markingCrossCount,
       emergencyServedCount: this.emergencyServedCount,
       emergencyPreemption: this.emergencyPreemption,

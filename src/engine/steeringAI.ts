@@ -77,7 +77,7 @@ export function computePurePursuitLateralStep(
     v.overtakeState === 'abort' ||
     ((Boolean(v.crossingMarking) || v.lateralOffset < -0.75) &&
       Math.abs(v.targetLateralOffset) < Math.abs(v.lateralOffset) - 0.05);
-  if (Math.abs(latDiff) <= 0.008 || (!returningFromOncoming && !v.isReversing && v.speed <= 0.25)) {
+  if (Math.abs(latDiff) <= 0.008 || (!returningFromOncoming && !v.isReversing && v.speed <= 0.1)) {
     const damped = v.lateralVelocity * Math.max(0, 1 - 12 * dt);
     return { nextLatVel: Math.abs(damped) < 0.01 ? 0 : damped, stepLat: 0, steerAngle: 0 };
   }
@@ -629,9 +629,21 @@ export function computePurePursuit2DSteer(
     clampedDist < v.exitLineDist
   ) {
     const turnProg = (clampedDist - v.stopLineDist) / (v.exitLineDist - v.stopLineDist);
-    apexShift = v.turnApexBias * Math.sin(Math.PI * turnProg);
+    // Motors clip an early apex; heavy trucks swing late to protect rear axle off-tracking
+    const shapedProg =
+      v.vClass === 'motor'
+        ? Math.pow(turnProg, 0.72)
+        : v.vClass === 'heavy'
+          ? Math.pow(turnProg, 1.38)
+          : turnProg;
+    apexShift = v.turnApexBias * Math.sin(Math.PI * shapedProg);
   }
-  const effLatOffset = desiredLatOffset + apexShift;
+  // Subtle OU human steering wander only while cruising straight outside the box
+  const wanderShift =
+    !v.isReversing && v.turn === 'straight' && v.speed > 2.2 && !v.hasExitedIntersection
+      ? (v.wanderOffset ?? 0) * (v.vClass === 'motor' ? 1.15 : v.vClass === 'heavy' ? 0.45 : 0.85)
+      : 0;
+  const effLatOffset = desiredLatOffset + apexShift + wanderShift;
   // Canvas Y-down LHT outward-left normal of heading is (sin h, -cos h)
   const targetX = baseX + Math.sin(sample.heading) * effLatOffset;
   const targetY = baseY - Math.cos(sample.heading) * effLatOffset;

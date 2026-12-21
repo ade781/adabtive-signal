@@ -578,10 +578,11 @@ export class PedestrianSystem {
       if (fwd < halfLen - 0.35) continue;
 
       const gap = fwd - halfLen - PED_RADIUS;
-      if (gap > MAX_LOOKAHEAD_DIST) continue;
+      if (gap > (matchesDest && !matchesOrigin ? 9.0 : MAX_LOOKAHEAD_DIST)) continue;
 
       const lat = Math.abs(-dx * sinH + dy * cosH);
-      if (lat > maxLat) continue;
+      const effMaxLat = matchesDest && !matchesOrigin ? v.width * 0.5 + 0.35 : maxLat;
+      if (lat > effMaxLat) continue;
 
       const clampedGap = gap < 0 ? 0 : gap;
       if (clampedGap < bestDist) {

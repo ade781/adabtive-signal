@@ -76,16 +76,42 @@ export const TopBar: React.FC<TopBarProps> = ({
     phaseDuration > 0
       ? Math.max(0, Math.min(100, (displayRemaining / phaseDuration) * 100))
       : 0;
-  const activePhaseDisplay =
-    signal.activeColor === 'red'
-      ? 'All-Red'
-      : signal.multiPhase &&
-        signal.multiPhase.activePhaseLabel &&
-        config.signalPhasePreset !== '4-phase-split'
-      ? signal.multiPhase.activePhaseLabel
-      : signal.multiPhase?.activePhaseLabel && config.customTopology
-      ? signal.multiPhase.activePhaseLabel
-      : ARM_LABELS[signal.activeArm] ?? signal.activeArm;
+  const isFlash = signal.mode === 'flash-yellow';
+  const isManualAllRed = signal.mode === 'all-red';
+  const isHold = signal.mode === 'hold';
+  const effectiveBadgeColor = isFlash
+    ? 'bg-amber-50 text-amber-800 border-amber-300'
+    : isManualAllRed
+    ? 'bg-rose-50 text-rose-700 border-rose-300'
+    : isHold
+    ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+    : COLOR_BADGE[signal.activeColor];
+  const effectiveDotColor = isFlash
+    ? 'bg-amber-500 animate-pulse'
+    : isManualAllRed
+    ? 'bg-rose-500'
+    : isHold
+    ? 'bg-emerald-500'
+    : signal.activeColor === 'green'
+    ? 'bg-emerald-500'
+    : signal.activeColor === 'yellow'
+    ? 'bg-amber-500'
+    : 'bg-rose-500';
+  const activePhaseDisplay = isFlash
+    ? 'FLASH · Pak Ogah'
+    : isManualAllRed
+    ? 'All-Red (Manual)'
+    : isHold
+    ? `HOLD · ${ARM_LABELS[signal.holdArmId ?? ''] ?? signal.holdArmId ?? signal.activeArm}`
+    : signal.activeColor === 'red'
+    ? 'All-Red'
+    : signal.multiPhase &&
+      signal.multiPhase.activePhaseLabel &&
+      config.signalPhasePreset !== '4-phase-split'
+    ? signal.multiPhase.activePhaseLabel
+    : signal.multiPhase?.activePhaseLabel && config.customTopology
+    ? signal.multiPhase.activePhaseLabel
+    : ARM_LABELS[signal.activeArm] ?? signal.activeArm;
 
   const armCount = config.customTopology?.arms.length ?? 4;
 
@@ -291,31 +317,25 @@ export const TopBar: React.FC<TopBarProps> = ({
 
             <div className="flex items-center gap-2">
               <div
-                className={`px-2.5 py-1 rounded-md border text-xs font-medium flex items-center gap-1.5 ${
-                  COLOR_BADGE[signal.activeColor]
-                }`}
+                className={`px-2.5 py-1 rounded-md border text-xs font-medium flex items-center gap-1.5 ${effectiveBadgeColor}`}
               >
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    signal.activeColor === 'green'
-                      ? 'bg-emerald-500'
-                      : signal.activeColor === 'yellow'
-                      ? 'bg-amber-500'
-                      : 'bg-rose-500'
-                  }`}
-                />
+                <span className={`w-2 h-2 rounded-full ${effectiveDotColor}`} />
                 <span>{activePhaseDisplay}</span>
-                <span className="font-mono tabular-nums font-semibold">
-                  {displayRemaining.toFixed(1)}s
-                </span>
+                {!isFlash && !isManualAllRed && !isHold && (
+                  <span className="font-mono tabular-nums font-semibold">
+                    {displayRemaining.toFixed(1)}s
+                  </span>
+                )}
               </div>
 
-              <div className="w-16 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                <div
-                  className={`h-full transition-colors duration-100 ${PROGRESS_BAR[signal.activeColor]}`}
-                  style={{ width: `${pct}%` }}
-                />
-              </div>
+              {!isFlash && !isManualAllRed && !isHold && (
+                <div className="w-16 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full transition-colors duration-100 ${PROGRESS_BAR[signal.activeColor]}`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              )}
             </div>
           </div>
         </>

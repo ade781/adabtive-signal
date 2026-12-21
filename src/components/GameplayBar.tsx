@@ -251,6 +251,8 @@ export const GameplayBar: React.FC<GameplayBarProps> = ({
       {/* Right: Challenge selector + Live LOS/Score pill + Lab buttons */}
       <div className="flex flex-wrap items-center gap-2">
         <select
+          id="challenge-select"
+          name="challenge"
           aria-label="Pilih skenario tantangan"
           value={activeChallengeId ?? ''}
           onChange={(e) => onSelectChallenge(e.target.value ? e.target.value : null)}

@@ -420,12 +420,15 @@ export class SideFrictionSystem {
         bestGap = clampedGap;
         bestZone = z;
         // LHT: lane 0 is innermost (median / driver's right), lane L-1 is curb (driver's left).
-        // Shift away from curb ('right') whenever an inner lane exists; otherwise 'left' if room.
+        // Shift away from curb ('right') whenever an inner lane exists or road is wide enough to squeeze;
+        // otherwise 'left' if an outer lane exists.
         const maxLane = laneCenters ? laneCenters.length - 1 : Math.max(v.laneIndex, z.laneIndex);
         if (z.laneIndex > 0) {
           bestShift = 'right';
         } else if (maxLane >= 1) {
           bestShift = 'left';
+        } else if (lw >= 3.4) {
+          bestShift = 'right';
         } else {
           bestShift = null;
         }

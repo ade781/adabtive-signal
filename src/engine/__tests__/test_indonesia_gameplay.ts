@@ -2,7 +2,7 @@ import { smoothLongitudinalAccel } from '../longitudinalAI';
 import { TrafficSimulation } from '../simulation';
 import { computePurePursuit2DSteer } from '../steeringAI';
 import { WEATHER_PROFILES } from '../environmentDynamics';
-import type { SimVehicle } from '../behaviors';
+import { assignReactionWave, type SimVehicle } from '../behaviors';
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
@@ -118,4 +118,53 @@ console.log('--- Running Indonesian Gameplay & Organic Physics Verification ---'
     `micro=[${Array.from(microClasses).join(',')}] blinkers=[${Array.from(blinkerBehaviors).join(',')}] ` +
     `flags={sneak:${sawShoulderSneak},dropOff:${sawDropOff},swarm:${sawSwarm},startle:${sawStartle},horn:${sawHornDomino},sCurve:${sawAvoidSpring},sticky:${sawStickyBlinker},wrong:${sawWrongBlinker}}`
   );
+}
+
+// 5. Reaction wave human stagger (cars must not launch in 40ms lockstep)
+{
+  const mkCar = (id: number, dist: number): SimVehicle =>
+    ({
+      id,
+      vClass: 'car',
+      originArm: 'north',
+      laneIndex: 0,
+      isSlipLane: false,
+      distanceAlongPath: dist,
+      stopLineDist: 75,
+      speed: 0,
+      archetype: 'commuter',
+      profile: 'normal',
+      reactionTimer: 0,
+      redWaitTime: 0,
+      rhkAnticipating: false,
+    }) as unknown as SimVehicle;
+  const q = [mkCar(1, 70), mkCar(2, 64), mkCar(3, 58)];
+  assignReactionWave(q, 'north', 1, 1.0, () => 0.5);
+  const gap12 = q[1].reactionTimer - q[0].reactionTimer;
+  const gap23 = q[2].reactionTimer - q[1].reactionTimer;
+  assert(gap12 >= 0.22 && gap23 >= 0.22, `Expected human car reaction wave >= 0.22s, got ${gap12.toFixed(3)}s / ${gap23.toFixed(3)}s`);
+  console.log(`[PASS] Human reaction wave stagger (row gaps: ${gap12.toFixed(3)}s, ${gap23.toFixed(3)}s)`);
+}
+
+// 6. Persistent hornYieldOffset & OU wanderOffset + proportional startlePhase (no immediate overwrite)
+{
+  const sim = new TrafficSimulation({ motorRate: 30, carRate: 24, heavyRate: 4, driverDiscipline: 0.55 });
+  sim.setSeed(909);
+  for (let i = 0; i < 120; i++) sim.step(0.05);
+  const vs: SimVehicle[] = (sim as any).vehicles;
+  assert(vs.length > 0, 'Expected active vehicles');
+  const car = vs.find((v) => v.vClass === 'car' && v.distanceAlongPath < v.stopLineDist - 12 && !v.isReversing) ?? vs[0];
+  car.hornYieldOffset = 0.42;
+  car.hornYieldTimer = 1.5;
+  car.ttcMin = 0.9;
+  car.speed = Math.max(car.speed, 4.0);
+  sim.step(0.05);
+  assert((car.hornYieldOffset ?? 0) > 0.35 && (car.hornYieldTimer ?? 0) > 1.3, 'hornYieldOffset must persist instead of being wiped by ambient lateral control');
+  // Startle should begin in phase 1 (dead-time) rather than instantly slamming phase 2
+  const seenPhase1 = (car.startlePhase ?? 0) === 1;
+  assert(seenPhase1 || (car.startleTimer ?? 0) === 0, `Expected startle to begin in phase 1 dead-time, got phase=${car.startlePhase}`);
+  for (let i = 0; i < 80; i++) sim.step(0.05);
+  const anyWander = vs.some((v) => Math.abs(v.wanderOffset ?? 0) > 0.005);
+  assert(anyWander, 'Expected organic OU wanderOffset active on cruising vehicles');
+  console.log('[PASS] Persistent hornYieldOffset, proportional startlePhase & OU wanderOffset');
 }

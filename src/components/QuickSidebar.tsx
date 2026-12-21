@@ -165,6 +165,8 @@ export const QuickSidebar: React.FC<QuickSidebarProps> = ({
           </div>
 
           <input
+            id="quick-green-duration"
+            name="greenDuration"
             type="range"
             aria-label="Durasi Lampu Hijau"
             min={5}
@@ -178,6 +180,8 @@ export const QuickSidebar: React.FC<QuickSidebarProps> = ({
           <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
             <span>Belok Kiri Langsung (LTOR)</span>
             <input
+              id="quick-ltor-toggle"
+              name="leftTurnOnRed"
               type="checkbox"
               checked={config.leftTurnOnRed}
               onChange={(e) => onChange({ leftTurnOnRed: e.target.checked })}
@@ -202,6 +206,8 @@ export const QuickSidebar: React.FC<QuickSidebarProps> = ({
                 </span>
               </div>
               <input
+                id="quick-motor-rate"
+                name="motorRate"
                 type="range"
                 min={0}
                 max={150}
@@ -220,6 +226,8 @@ export const QuickSidebar: React.FC<QuickSidebarProps> = ({
                 </span>
               </div>
               <input
+                id="quick-car-rate"
+                name="carRate"
                 type="range"
                 min={0}
                 max={100}
@@ -238,6 +246,8 @@ export const QuickSidebar: React.FC<QuickSidebarProps> = ({
                 </span>
               </div>
               <input
+                id="quick-heavy-rate"
+                name="heavyRate"
                 type="range"
                 min={0}
                 max={50}
@@ -257,6 +267,8 @@ export const QuickSidebar: React.FC<QuickSidebarProps> = ({
               </span>
             </div>
             <input
+              id="quick-discipline"
+              name="driverDiscipline"
               type="range"
               min={0}
               max={100}

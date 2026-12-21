@@ -476,6 +476,7 @@ export interface SimStats {
   yieldConflictCount?: number;
   yellowBoxHoldCount?: number;
   reverseRecoveryCount?: number;
+  deadlockResolvedCount?: number;
   markingCrossCount?: number;
   nearMissCount?: number;
   incidentCount?: number;
