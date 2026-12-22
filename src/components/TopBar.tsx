@@ -35,6 +35,21 @@ interface TopBarProps {
   phaseDuration: number;
   simTime: number;
   environment?: EnvironmentTelemetry;
+  liveMode?: 'live' | 'reconnecting' | 'local';
+  liveViewers?: number;
+  liveUptimeSec?: number;
+  liveStartedAtMs?: number | null;
+}
+
+export function formatUptime(totalSec: number): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(totalSec) ? totalSec : 0));
+  const days = Math.floor(s / 86400);
+  const hours = Math.floor((s % 86400) / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (days > 0) return `${days}h ${pad(hours)}:${pad(mins)}:${pad(secs)}`;
+  return `${pad(hours)}:${pad(mins)}:${pad(secs)}`;
 }
 
 const ARM_LABELS: Record<string, string> = {
@@ -71,6 +86,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   phaseDuration,
   simTime,
   environment,
+  liveMode = 'local',
+  liveViewers = 1,
+  liveUptimeSec,
+  liveStartedAtMs,
 }) => {
   const displayRemaining = Math.max(0, signal.phaseRemaining);
   const pct =
@@ -140,6 +159,48 @@ export const TopBar: React.FC<TopBarProps> = ({
                   }`}
                 >
                   {running ? 'RUNNING' : 'PAUSED'}
+                </span>
+              )}
+              {activeView === 'simulator' && (
+                <span
+                  title={
+                    liveMode === 'live'
+                      ? `Tersinkronisasi LIVE di server VPS (${liveViewers} penonton)${
+                          liveStartedAtMs
+                            ? ` · Mulai ${new Date(liveStartedAtMs).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })} WIB`
+                            : ''
+                        }`
+                      : liveMode === 'reconnecting'
+                        ? 'Menyambung ulang ke server LIVE VPS...'
+                        : 'Mode lokal browser (tidak terhubung ke server LIVE)'
+                  }
+                  className={`inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border tabular-nums ${
+                    liveMode === 'live'
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                      : liveMode === 'reconnecting'
+                        ? 'bg-amber-50 text-amber-800 border-amber-300'
+                        : 'bg-slate-50 text-slate-600 border-slate-200'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      liveMode === 'live'
+                        ? 'bg-emerald-500 animate-pulse'
+                        : liveMode === 'reconnecting'
+                          ? 'bg-amber-500 animate-pulse'
+                          : 'bg-slate-400'
+                    }`}
+                  />
+                  <span>
+                    {liveMode === 'live'
+                      ? `LIVE${liveViewers > 1 ? ` · ${liveViewers}` : ''}`
+                      : liveMode === 'reconnecting'
+                        ? 'SYNC...'
+                        : 'LOKAL'}
+                  </span>
+                  <span className="opacity-45">|</span>
+                  <Clock className="w-2.5 h-2.5 opacity-70" />
+                  <span>{formatUptime(liveUptimeSec ?? simTime)}</span>
                 </span>
               )}
               {activeView === 'draw' && (

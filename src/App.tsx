@@ -4,15 +4,22 @@ import { VfxSystem } from './canvas/vfxSystem';
 import { GameplayBar, MapInteractionTool } from './components/GameplayBar';
 import { LabModal } from './components/LabModal';
 import { LogReportModal } from './components/LogReportModal';
+import { ResetConfirmModal } from './components/ResetConfirmModal';
 import { QuickSidebar } from './components/QuickSidebar';
 import { SettingsPage } from './components/SettingsPage';
 import { TelemetryStrip } from './components/TelemetryStrip';
-import { TopBar } from './components/TopBar';
+import { formatUptime, TopBar } from './components/TopBar';
 import { DrawWorkspace } from './draw/DrawWorkspace';
 import { getArmGreenDuration } from './engine/constants';
 import { MAP_OVERLAY_PRESETS } from './engine/driverIntelligence';
 import { FlightRecorder } from './engine/flightRecorder';
 import { SCENARIO_CHALLENGES } from './engine/gameplayMetrics';
+import {
+  LiveBroadcastPayload,
+  LiveConnectionState,
+  resolveLiveApiUrl,
+  sendLiveAction,
+} from './engine/liveClient';
 import { MAP_CONTEXTS } from './engine/mapContextAI';
 import { cloneTopology, GIWANGAN_TOPOLOGY } from './engine/samplingBlueprints';
 import { SimEvent } from './engine/simEvents';
@@ -113,6 +120,16 @@ function AppContent() {
     tab: 'ab',
   });
   const [logModalTargetId, setLogModalTargetId] = useState<number | null | undefined>(undefined);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [liveMode, setLiveMode] = useState<LiveConnectionState>('local');
+  const [liveViewers, setLiveViewers] = useState(1);
+  const [liveUptimeSec, setLiveUptimeSec] = useState(0);
+  const [liveStartedAtMs, setLiveStartedAtMs] = useState<number | null>(null);
+  const [liveSeed, setLiveSeed] = useState(1337);
+  const liveModeRef = useRef<LiveConnectionState>('local');
+  const lastLiveFrameMsRef = useRef<number>(0);
+  const lastRemoteConfigJsonRef = useRef<string>('');
+  const lastResetUptimeRef = useRef<number>(0);
   const flightRecorderRef = useRef<FlightRecorder | null>(null);
   if (flightRecorderRef.current === null) {
     flightRecorderRef.current = new FlightRecorder();
@@ -140,8 +157,129 @@ function AppContent() {
     playerVehicleIdRef.current = playerVehicleId;
   }, [playerVehicleId]);
 
+  // Connect to authoritative VPS Live SSE stream when available; graceful local fallback offline/dev
   useEffect(() => {
-    if (!running || activeView !== 'simulator') {
+    if (typeof EventSource === 'undefined') return;
+    let closed = false;
+    let receivedAny = false;
+    const es = new EventSource(resolveLiveApiUrl('/stream'));
+
+    es.onopen = () => {
+      if (closed) return;
+      liveModeRef.current = 'live';
+      setLiveMode('live');
+    };
+
+    es.onmessage = (ev) => {
+      if (closed) return;
+      try {
+        const msg = JSON.parse(ev.data) as LiveBroadcastPayload;
+        if (!msg || msg.type !== 'state' || !msg.snapshot) return;
+        receivedAny = true;
+        if (liveModeRef.current !== 'live') {
+          liveModeRef.current = 'live';
+          setLiveMode('live');
+        }
+        lastLiveFrameMsRef.current = performance.now();
+        setLiveViewers(msg.viewers ?? 1);
+        setLiveUptimeSec(msg.uptimeSec ?? 0);
+        setLiveStartedAtMs(msg.startedAtMs ?? null);
+        setLiveSeed(msg.seed ?? 1337);
+        setRunning(Boolean(msg.running));
+        if (msg.speed === 1 || msg.speed === 2 || msg.speed === 5) {
+          setSpeed(msg.speed);
+        }
+
+        // Sync local compiled topology when server config changes
+        const cfgJson = JSON.stringify(msg.snapshot.config);
+        if (cfgJson !== lastRemoteConfigJsonRef.current) {
+          lastRemoteConfigJsonRef.current = cfgJson;
+          sim.updateConfig(msg.snapshot.config);
+          setInspectorConfig(msg.snapshot.config);
+        }
+
+        // Reset FlightRecorder when server simulation was reset (uptime dropped)
+        if (msg.uptimeSec + 2 < lastResetUptimeRef.current) {
+          flightRecorderRef.current?.reset();
+        }
+        lastResetUptimeRef.current = msg.uptimeSec;
+
+        snapshotRef.current = msg.snapshot;
+        setUiSnapshot(msg.snapshot);
+
+        // Sync player control state if vehicle exited
+        const nextPlayerId = msg.snapshot.stats.playerVehicleId ?? null;
+        if (playerVehicleIdRef.current !== nextPlayerId) {
+          playerVehicleIdRef.current = nextPlayerId;
+          setPlayerVehicleId(nextPlayerId);
+          if (nextPlayerId === null) {
+            keysRef.current.clear();
+          }
+        }
+
+        // Ingest server events into FlightRecorder, VFX & Web Audio
+        const events = Array.isArray(msg.events) ? msg.events : [];
+        if (events.length > 0) {
+          flightRecorderRef.current?.recordEvents(events, msg.snapshot.stats.simTime);
+          vfxRef.current?.ingestEvents(events, msg.snapshot.config.cameraShakeEnabled !== false);
+          if (!soundEngine.isMuted()) {
+            let lx = 0;
+            let ly = 0;
+            const fid = followVehicleIdRef.current;
+            if (fid !== null) {
+              const fv = msg.snapshot.vehicles.find((v) => v.id === fid);
+              if (fv) {
+                lx = fv.x;
+                ly = fv.y;
+              }
+            }
+            soundEngine.consumeEvents(events, lx, ly);
+          }
+        }
+        flightRecorderRef.current?.recordFrame(msg.snapshot);
+        if (!soundEngine.isMuted()) {
+          const density = Math.min(1, msg.snapshot.vehicles.length / 40);
+          soundEngine.updateAmbientCity(density, msg.snapshot.stats.environment?.rainIntensity ?? 0);
+        }
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    };
+
+    es.onerror = () => {
+      if (closed) return;
+      if (receivedAny) {
+        liveModeRef.current = 'reconnecting';
+        setLiveMode('reconnecting');
+      } else {
+        // No live server available (e.g. standalone npm run dev) -> stay in local mode
+        liveModeRef.current = 'local';
+        setLiveMode('local');
+        es.close();
+      }
+    };
+
+    return () => {
+      closed = true;
+      es.close();
+    };
+  }, [sim]);
+
+  useEffect(() => {
+    if (activeView !== 'simulator') return;
+    if (liveMode === 'live') {
+      // Smooth 60fps interpolation between incoming 10 Hz live SSE frames
+      let rafId = 0;
+      const interpLoop = (now: number) => {
+        const elapsed = now - lastLiveFrameMsRef.current;
+        physicsAlphaRef.current = Math.max(0, Math.min(1, elapsed / 100));
+        rafId = requestAnimationFrame(interpLoop);
+      };
+      rafId = requestAnimationFrame(interpLoop);
+      return () => cancelAnimationFrame(rafId);
+    }
+
+    if (!running) {
       physicsAlphaRef.current = sim.getPhysicsAlpha();
       snapshotRef.current = sim.getSnapshot();
       setUiSnapshot(snapshotRef.current);
@@ -220,10 +358,24 @@ function AppContent() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [running, speed, sim, activeView]);
+  }, [running, speed, sim, activeView, liveMode]);
 
   const handleConfigChange = useCallback(
     (partial: Partial<SimConfig>) => {
+      if (liveModeRef.current === 'live') {
+        void sendLiveAction({ type: 'updateConfig', patch: partial });
+        if ('customTopology' in partial || 'environmentId' in partial) {
+          flightRecorderRef.current?.reset();
+          setSelectedVehicleId(null);
+          followVehicleIdRef.current = null;
+          setFollowVehicleId(null);
+          playerVehicleIdRef.current = null;
+          setPlayerVehicleId(null);
+          keysRef.current.clear();
+        }
+        setInspectorConfig((prev) => ({ ...prev, ...partial }));
+        return;
+      }
       sim.updateConfig(partial);
       if ('customTopology' in partial || 'environmentId' in partial) {
         flightRecorderRef.current?.reset();
@@ -275,6 +427,20 @@ function AppContent() {
   }, [sim]);
 
   const handleReset = useCallback(() => {
+    setResetConfirmOpen(false);
+    if (liveModeRef.current === 'live') {
+      flightRecorderRef.current?.reset();
+      vfxRef.current?.reset();
+      eventsBufRef.current.length = 0;
+      keysRef.current.clear();
+      setSelectedVehicleId(null);
+      followVehicleIdRef.current = null;
+      setFollowVehicleId(null);
+      playerVehicleIdRef.current = null;
+      setPlayerVehicleId(null);
+      void sendLiveAction({ type: 'reset' });
+      return;
+    }
     sim.setPlayerVehicle(null);
     sim.reset();
     flightRecorderRef.current?.reset();
@@ -298,8 +464,19 @@ function AppContent() {
     setDrawTick((t) => t + 1);
   }, [sim]);
 
+  const handleRequestReset = useCallback(() => {
+    setResetConfirmOpen(true);
+  }, []);
+
   const handleSpawnEmergency = useCallback(
     (armId?: string) => {
+      if (liveModeRef.current === 'live') {
+        void sendLiveAction({ type: 'spawnEmergency', armId, kind: 'ambulance' });
+        soundEngine.playClick();
+        soundEngine.playSirenPulse();
+        showExportToast({ type: 'success', message: 'Ambulans darurat dikirim ke simulasi LIVE' });
+        return;
+      }
       const ok = sim.spawnEmergencyVehicle(armId, 'ambulance');
       soundEngine.playClick();
       if (ok) {
@@ -321,6 +498,12 @@ function AppContent() {
   }, [sim, syncAfterAction]);
 
   const handleClearHazards = useCallback(() => {
+    if (liveModeRef.current === 'live') {
+      void sendLiveAction({ type: 'clearHazards' });
+      soundEngine.playClick();
+      showExportToast({ type: 'success', message: 'Hambatan galian & insiden dibersihkan (LIVE)' });
+      return;
+    }
     sim.clearUserRoadwork();
     sim.clearIncidents();
     soundEngine.playClick();
@@ -340,6 +523,18 @@ function AppContent() {
   const handleSelectChallenge = useCallback(
     (id: string | null) => {
       setActiveChallengeId(id);
+      if (liveModeRef.current === 'live') {
+        flightRecorderRef.current?.reset();
+        vfxRef.current?.reset();
+        setSelectedVehicleId(null);
+        followVehicleIdRef.current = null;
+        setFollowVehicleId(null);
+        playerVehicleIdRef.current = null;
+        setPlayerVehicleId(null);
+        void sendLiveAction({ type: 'setActiveChallenge', challengeId: id });
+        soundEngine.playClick();
+        return;
+      }
       if (id) {
         const ch = SCENARIO_CHALLENGES.find((c) => c.id === id);
         if (ch) {
@@ -371,6 +566,12 @@ function AppContent() {
   const handleMapAction = useCallback(
     (action: { tool: 'roadwork' | 'emergency' | 'signal'; worldX: number; worldY: number; armId?: string }) => {
       if (action.tool === 'roadwork') {
+        if (liveModeRef.current === 'live') {
+          void sendLiveAction({ type: 'toggleRoadworkAt', x: action.worldX, y: action.worldY });
+          soundEngine.playClick();
+          showExportToast({ type: 'warning', message: 'Galian jalan diperbarui (LIVE)' });
+          return;
+        }
         const res = sim.toggleRoadworkAt(action.worldX, action.worldY);
         soundEngine.playClick();
         showExportToast({
@@ -380,6 +581,12 @@ function AppContent() {
         syncAfterAction();
       } else if (action.tool === 'signal') {
         if (action.armId) {
+          if (liveModeRef.current === 'live') {
+            void sendLiveAction({ type: 'overrideSignalToArm', armId: action.armId });
+            soundEngine.playClick();
+            showExportToast({ type: 'success', message: `Override lampu ke lengan ${action.armId} (LIVE)` });
+            return;
+          }
           sim.overrideSignalToArm(action.armId);
           soundEngine.playClick();
           showExportToast({
@@ -412,7 +619,7 @@ function AppContent() {
       const cloned = cloneTopology(topology);
       const dt = cloned.defaultTraffic;
       const matchedEnvId = cloned.id && MAP_CONTEXTS[cloned.id] ? cloned.id : 'default';
-      sim.updateConfig({
+      const patch: Partial<SimConfig> = {
         customTopology: cloned,
         scenarioName: cloned.name,
         scenarioNotes: cloned.description || `Peta custom Draw (${cloned.arms.length} lengan)`,
@@ -433,7 +640,15 @@ function AppContent() {
               allRedDuration: dt.allRedDuration,
             }
           : {}),
-      });
+      };
+      if (liveModeRef.current === 'live') {
+        void sendLiveAction({ type: 'updateConfig', patch });
+        setSelectedVehicleId(null);
+        setDrawSeedTopology(cloned);
+        setActiveView('simulator');
+        return;
+      }
+      sim.updateConfig(patch);
       setSelectedVehicleId(null);
       setDrawSeedTopology(cloned);
       snapshotRef.current = sim.getSnapshot();
@@ -455,7 +670,19 @@ function AppContent() {
     setActiveView('draw');
   }, [inspectorConfig]);
 
-  const handleToggleRun = useCallback(() => setRunning((r) => !r), []);
+  const handleToggleRun = useCallback(() => {
+    if (liveModeRef.current === 'live') {
+      void sendLiveAction({ type: 'toggleRun' });
+      return;
+    }
+    setRunning((r) => !r);
+  }, []);
+  const handleSpeedChange = useCallback((s: number) => {
+    setSpeed(s);
+    if (liveModeRef.current === 'live') {
+      void sendLiveAction({ type: 'setSpeed', speed: s });
+    }
+  }, []);
   const handleToggleGrid = useCallback(() => setShowGrid((g) => !g), []);
   const handleChangeOverlayLayers = useCallback((next: MapOverlayLayers) => {
     setOverlayLayers(next);
@@ -491,6 +718,21 @@ function AppContent() {
   }, []);
   const handleTogglePlayerDrive = useCallback(
     (id: number | null) => {
+      if (liveModeRef.current === 'live') {
+        void sendLiveAction({ type: 'setPlayerVehicle', id });
+        playerVehicleIdRef.current = id;
+        setPlayerVehicleId(id);
+        keysRef.current.clear();
+        if (id !== null) {
+          setSelectedVehicleId(id);
+          followVehicleIdRef.current = id;
+          setFollowVehicleId(id);
+        } else {
+          void sendLiveAction({ type: 'setPlayerInput', input: null });
+        }
+        soundEngine.playClick();
+        return;
+      }
       sim.setPlayerVehicle(id);
       const activeId = sim.getPlayerVehicleId();
       playerVehicleIdRef.current = activeId;
@@ -522,6 +764,16 @@ function AppContent() {
   const handleSignalClick = useCallback(
     (armId: string, shiftKey: boolean) => {
       soundEngine.playClick();
+      if (liveModeRef.current === 'live') {
+        void sendLiveAction(
+          shiftKey ? { type: 'toggleHoldArm', armId } : { type: 'overrideSignalToArm', armId }
+        );
+        showExportToast({
+          type: 'success',
+          message: shiftKey ? `Hold hijau lengan ${armId} diubah (LIVE)` : `Prioritas lampu dialihkan ke lengan ${armId} (LIVE)`,
+        });
+        return;
+      }
       if (shiftKey) {
         sim.toggleHoldArm(armId);
         const snap = sim.getSnapshot();
@@ -545,6 +797,12 @@ function AppContent() {
   );
   const handleSetSignalMode = useCallback(
     (mode: SignalControlMode) => {
+      if (liveModeRef.current === 'live') {
+        void sendLiveAction({ type: 'setSignalMode', mode });
+        soundEngine.playClick();
+        showExportToast({ type: mode === 'all-red' ? 'warning' : 'success', message: `Mode lampu diubah ke ${mode} (LIVE)` });
+        return;
+      }
       sim.setSignalMode(mode);
       soundEngine.playClick();
       const label =
@@ -585,7 +843,7 @@ function AppContent() {
     if (isExporting) return;
     setIsExporting(true);
     try {
-      const snapshot = sim.getSnapshot();
+      const snapshot = liveModeRef.current === 'live' ? snapshotRef.current : sim.getSnapshot();
       const { exportSimulationReportXlsx } = await import('./utils/reportExporter');
       exportSimulationReportXlsx(snapshot);
       if (snapshot.stats.totalExitedAllTime === 0) {
@@ -639,7 +897,11 @@ function AppContent() {
         handbrake: keys.has('Space'),
         horn: keys.has('KeyH'),
       };
-      sim.setPlayerInput(input);
+      if (liveModeRef.current === 'live') {
+        void sendLiveAction({ type: 'setPlayerInput', input });
+      } else {
+        sim.setPlayerInput(input);
+      }
     };
 
     const isEditable = (el: HTMLElement | null) =>
@@ -712,15 +974,15 @@ function AppContent() {
           return;
         }
         e.preventDefault();
-        setRunning((r) => !r);
+        handleToggleRun();
       } else if (e.key === 'r' || e.key === 'R') {
         e.preventDefault();
-        handleReset();
+        handleRequestReset();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleReset, activeView]);
+  }, [handleRequestReset, handleToggleRun, activeView]);
 
   const compiledTopology = useMemo(
     () => sim.getCompiledTopology(),
@@ -775,16 +1037,20 @@ function AppContent() {
         onViewChange={setActiveView}
         running={running}
         onToggleRun={handleToggleRun}
-        onReset={handleReset}
+        onReset={handleRequestReset}
         onDownloadReport={handleDownloadReport}
         isExporting={isExporting}
         speed={speed}
-        onSpeedChange={setSpeed}
+        onSpeedChange={handleSpeedChange}
         signal={uiSnapshot.signal}
         config={inspectorConfig}
         phaseDuration={phaseDuration}
         simTime={uiSnapshot.stats.simTime}
         environment={uiSnapshot.stats.environment}
+        liveMode={liveMode}
+        liveViewers={liveViewers}
+        liveUptimeSec={liveMode === 'live' ? liveUptimeSec : uiSnapshot.stats.simTime}
+        liveStartedAtMs={liveStartedAtMs}
       />
 
       <div className={activeView === 'draw' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
@@ -880,8 +1146,17 @@ function AppContent() {
         focusVehicleId={logModalTargetId ?? null}
         recorder={flightRecorderRef.current}
         snapshot={snapshotRef.current}
-        seed={sim.getSeed()}
+        seed={liveMode === 'live' ? liveSeed : sim.getSeed()}
         onClose={() => setLogModalTargetId(undefined)}
+      />
+
+      <ResetConfirmModal
+        open={resetConfirmOpen}
+        isLive={liveMode === 'live'}
+        uptimeLabel={formatUptime(liveMode === 'live' ? liveUptimeSec : uiSnapshot.stats.simTime)}
+        totalExited={uiSnapshot.stats.totalExitedAllTime}
+        onCancel={() => setResetConfirmOpen(false)}
+        onConfirm={handleReset}
       />
 
       {exportStatus && (

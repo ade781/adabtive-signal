@@ -33,7 +33,7 @@ export const DEFAULT_CONFIG: SimConfig = {
   },
   smartOvertaking: true,
   oncomingOvertaking: true,
-  pedestriansEnabled: true,
+  pedestriansEnabled: false,
   sideFrictionEnabled: true,
   emergencyEnabled: true,
   incidentsEnabled: true,

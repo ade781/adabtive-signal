@@ -181,7 +181,6 @@ export class TrafficSimulation {
   private playerInput: ManualInputState | null = null;
   private interventionCooldownSec = 0;
   private lastScreechEmitTime = -10;
-  private lastPelicanBeepTime = -10;
   private lastChallengeCompleted = false;
 
   private spawnAccum = { motor: 0, car: 0, heavy: 0 };
@@ -346,9 +345,8 @@ export class TrafficSimulation {
     this.eventQueue.emit('signal_click', 0, 0, 0.7, `PRIORITAS ${armId.toUpperCase()}`);
   }
 
-  public triggerPelicanCrossing(armId?: string): void {
-    this.pedestrians.triggerPelicanCrossing(armId);
-    this.eventQueue.emit('pelican_beep', 0, 0, 0.75, 'PELICAN AKTIF');
+  public triggerPelicanCrossing(_armId?: string): void {
+    // Pedestrians removed per user preference
   }
 
   private makeSpawnCtx(): SpawnContext {
@@ -472,7 +470,6 @@ export class TrafficSimulation {
     this.playerInput = null;
     this.interventionCooldownSec = 0;
     this.lastScreechEmitTime = -10;
-    this.lastPelicanBeepTime = -10;
     this.lastChallengeCompleted = false;
     this.forcedEmergencyArm = null;
     this.emergencyPreemption = { active: false, armId: null, vehicleId: null };
@@ -805,9 +802,7 @@ export class TrafficSimulation {
     const dirAction = this.eventDirector.step(subDt, directorOn, this.compiledTopology.armOrder, this.rng);
     if (dirAction) {
       this.eventQueue.emit('director_event', 0, 0, 0.85, dirAction.event.label);
-      if (dirAction.kind === 'school_crossing' && dirAction.armId) {
-        this.pedestrians.spawnWave(dirAction.armId, this.compiledTopology, 'school', this.rng);
-      } else if (dirAction.kind === 'emergency_convoy') {
+      if (dirAction.kind === 'emergency_convoy') {
         this.spawnEmergencyVehicle(dirAction.armId, 'ambulance');
         this.spawnEmergencyVehicle(undefined, 'fire');
       } else if (dirAction.kind === 'truck_breakdown') {
@@ -1480,15 +1475,9 @@ export class TrafficSimulation {
         this.compiledTopology,
         this.armColorsScratch,
         discipline.discipline,
-        this.config.pedestriansEnabled !== false,
+        false,
         this.rng,
-        this.vehicles,
-        (ped, veh, ttc) => {
-          this.eventQueue.emit('ped_near_miss', ped.x, ped.y, Math.min(1, Math.max(0.4, 1.3 - ttc * 0.4)), `NYARIS! ${ttc.toFixed(1)}s`, ttc, veh.id);
-          if (this.eventDirector.breakCombo()) {
-            this.eventQueue.emit('combo_break', ped.x, ped.y, 0.6, 'COMBO PUTUS');
-          }
-        }
+        this.vehicles
       );
       this.sideFriction.step(
         this.worldAgentAccumDt,
@@ -2086,29 +2075,7 @@ export class TrafficSimulation {
         }
       }
 
-      // 3b. World-agent constraints: dual-side pedestrians, side friction, incidents, emergency pull-over, & box tile reservations
-      if (!v.isSlipLane && (v.distanceAlongPath < v.stopLineDist + 0.5 || v.turn !== 'straight')) {
-        const pedHit = this.pedestrians.findBlockingPedestrianMultiArm(v);
-        const insideBoxClearing = v.distanceAlongPath > v.stopLineDist + 0.5 && !v.hasExitedIntersection;
-        if (pedHit && (!v.isEmergency || pedHit.dist < 3.5)) {
-          // Vehicles already clearing the box slow/crawl cautiously past exit zebra instead of deadlocking inside the box
-          if (insideBoxClearing && (v.boxWaitTime ?? 0) >= 2.2) {
-            this.arbitrator.proposeValues('pedestrian', '', Infinity, 1.35, 1.6, pedHit.pedId, false);
-          } else {
-            // Smooth IDM braking up to the zebra crossing (avoid speedCap=0 slamming from 20m away)
-            this.arbitrator.proposeValues('pedestrian', '', Math.max(0.1, pedHit.dist), 0, Infinity, pedHit.pedId, true);
-            if (pedHit.dist < nearestGap) {
-              nearestGap = Math.max(0.1, pedHit.dist);
-              leadSpeed = 0;
-              stoppingForSignal = true;
-            }
-          }
-          if (this.simTime - this.lastPelicanBeepTime > 1.8 && v.speed < 2.0) {
-            this.lastPelicanBeepTime = this.simTime;
-            this.eventQueue.emit('pelican_beep', v.x, v.y, 0.45);
-          }
-        }
-      }
+      // 3b. World-agent constraints: side friction, incidents, emergency pull-over, & box tile reservations
       let sideFrictionLatClaimed = false;
       let emergencyLatClaimed = false;
       let defensiveLatClaimed = false;

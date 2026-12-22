@@ -44,13 +44,6 @@ const DIRECTOR_EVENT_CATALOG: ReadonlyArray<DirectorEventDefinition> = [
     needsArm: false,
   },
   {
-    kind: 'school_crossing',
-    label: 'Rombongan Penyeberang Sekolah',
-    desc: 'Gelombang pejalan kaki sekolah menyeberang serentak pada zebra cross.',
-    durationSec: 16,
-    needsArm: true,
-  },
-  {
     kind: 'emergency_convoy',
     label: 'Konvoi Darurat',
     desc: 'Kendaraan darurat melaju cepat meminta prioritas sinyal segera.',

@@ -28,7 +28,6 @@ import {
   drawIncidentGroundLayers,
   drawIncidentSmokePlumes,
   drawInductiveDetectorLoops,
-  drawPedestrians,
   drawRainTireSpray,
   drawScreenSpaceArchetypePills,
   drawSelectedLockTag,
@@ -919,11 +918,6 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         dimmed,
         isPlayer
       );
-    }
-
-    // 2b. Ide #6: Pedestrians (top-down architectural figures above road/markings)
-    if (snap.pedestrians && snap.pedestrians.length > 0) {
-      drawPedestrians(ctx, snap.pedestrians, simTime, pulseWave, sunShadow);
     }
 
     if (snap.pakOgah && snap.pakOgah.active) {

@@ -426,7 +426,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <div className="grid grid-cols-1 gap-1.5">
                         {(
                           [
-                            { key: 'pedestriansEnabled', label: 'Pejalan Kaki & Zebra Cross' },
                             { key: 'sideFrictionEnabled', label: 'Hambatan Samping (Parkir Bahu / Galian)' },
                             { key: 'emergencyEnabled', label: 'Kendaraan Darurat & Preemption' },
                             { key: 'incidentsEnabled', label: 'Near-Miss TTC & Insiden Jalan' },

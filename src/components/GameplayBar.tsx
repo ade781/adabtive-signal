@@ -6,7 +6,6 @@ import {
   Construction,
   FlaskConical,
   MousePointer2,
-  PersonStanding,
   Siren,
   Sparkles,
   Target,
@@ -82,7 +81,6 @@ export const GameplayBar: React.FC<GameplayBarProps> = ({
   activeTool,
   onSelectTool,
   onSpawnEmergency,
-  onTriggerPelican,
   onClearHazards,
   hasActiveHazards,
   showDiagnostics,
@@ -164,16 +162,6 @@ export const GameplayBar: React.FC<GameplayBarProps> = ({
           >
             <Ambulance className="w-3 h-3" />
             <span>Ambulans</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onTriggerPelican}
-            title="Aktifkan penyeberangan pejalan kaki (Pelican)"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100 transition-colors duration-100"
-          >
-            <PersonStanding className="w-3 h-3" />
-            <span>Pelican</span>
           </button>
 
           {hasActiveHazards && (
