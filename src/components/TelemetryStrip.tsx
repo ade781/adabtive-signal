@@ -1,4 +1,5 @@
 import React from 'react';
+import { resolveAssetUrl } from '../canvas/assetLoader';
 import { CompiledTopology } from '../engine/topologyTypes';
 import { ArmId, SignalState, SimStats } from '../engine/types';
 import { evaluateLos } from '../utils/trafficMetrics';
@@ -90,7 +91,7 @@ export const TelemetryStrip: React.FC<TelemetryStripProps> = ({
         <div className="bg-white border border-slate-200 rounded-lg p-2.5 flex flex-col justify-between">
           <div className="flex items-center justify-between gap-1">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 truncate">
-              <img src="/assets/ui/icon-throughput.svg" alt="" className="w-3.5 h-3.5 opacity-75 shrink-0" />
+              <img src={resolveAssetUrl('/assets/ui/icon-throughput.svg')} alt="" className="w-3.5 h-3.5 opacity-75 shrink-0" />
               <span className="truncate">Fase ({activePhaseLabel})</span>
             </span>
             <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
@@ -119,7 +120,7 @@ export const TelemetryStrip: React.FC<TelemetryStripProps> = ({
         <div className="bg-white border border-slate-200 rounded-lg p-2.5 flex flex-col justify-between">
           <div className="flex items-center justify-between gap-1">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 truncate">
-              <img src="/assets/ui/icon-cycle.svg" alt="" className="w-3.5 h-3.5 opacity-75 shrink-0" />
+              <img src={resolveAssetUrl('/assets/ui/icon-cycle.svg')} alt="" className="w-3.5 h-3.5 opacity-75 shrink-0" />
               Siklus #{signal.cycleNumber}
             </span>
             <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 shrink-0">
@@ -188,7 +189,7 @@ export const TelemetryStrip: React.FC<TelemetryStripProps> = ({
         <div className="bg-white border border-slate-200 rounded-lg p-2.5 flex flex-col justify-between">
           <div className="flex items-center justify-between gap-1">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-              <img src="/assets/ui/icon-queue.svg" alt="" className="w-3.5 h-3.5 opacity-75 shrink-0" />
+              <img src={resolveAssetUrl('/assets/ui/icon-queue.svg')} alt="" className="w-3.5 h-3.5 opacity-75 shrink-0" />
               Antrean Aktif
             </span>
             <div className="flex items-center gap-1.5">

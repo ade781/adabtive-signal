@@ -18,6 +18,7 @@ import {
   SimConfig,
 } from '../engine/types';
 import { AppView } from '../App';
+import { resolveAssetUrl } from '../canvas/assetLoader';
 
 interface TopBarProps {
   activeView: AppView;
@@ -121,7 +122,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       <div className="flex items-center gap-3">
         <div className="flex items-center gap-2.5">
           <img
-            src="/assets/ui/logo-adaptive-signal.svg"
+            src={resolveAssetUrl('/assets/ui/logo-adaptive-signal.svg')}
             alt="Adaptive Signal"
             className="w-7 h-7"
           />

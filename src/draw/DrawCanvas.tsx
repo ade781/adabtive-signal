@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAssetsLoaded } from '../canvas/assetLoader';
+import { onAssetsLoaded, resolveAssetUrl } from '../canvas/assetLoader';
 import { drawTopologyRoadWorld } from '../canvas/drawStaticRoad';
 import { CanvasViewport, computeViewport, screenToWorld, worldToScreen, zoomAroundScreenPoint } from '../canvas/viewport';
 import { CompiledTopology, IntersectionTopology } from '../engine/topologyTypes';
@@ -84,7 +84,7 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
       setStaticMapImg(null);
       setStaticMapMissing(true);
     };
-    img.src = topology.staticMapImage;
+    img.src = resolveAssetUrl(topology.staticMapImage);
   }, [showStaticMap, topology.staticMapImage]);
 
   useEffect(() => {
