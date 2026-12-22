@@ -3,6 +3,7 @@ import { IntersectionCanvas } from './canvas/IntersectionCanvas';
 import { VfxSystem } from './canvas/vfxSystem';
 import { GameplayBar, MapInteractionTool } from './components/GameplayBar';
 import { LabModal } from './components/LabModal';
+import { LogReportModal } from './components/LogReportModal';
 import { QuickSidebar } from './components/QuickSidebar';
 import { SettingsPage } from './components/SettingsPage';
 import { TelemetryStrip } from './components/TelemetryStrip';
@@ -10,6 +11,7 @@ import { TopBar } from './components/TopBar';
 import { DrawWorkspace } from './draw/DrawWorkspace';
 import { getArmGreenDuration } from './engine/constants';
 import { MAP_OVERLAY_PRESETS } from './engine/driverIntelligence';
+import { FlightRecorder } from './engine/flightRecorder';
 import { SCENARIO_CHALLENGES } from './engine/gameplayMetrics';
 import { MAP_CONTEXTS } from './engine/mapContextAI';
 import { cloneTopology, GIWANGAN_TOPOLOGY } from './engine/samplingBlueprints';
@@ -110,6 +112,11 @@ function AppContent() {
     open: false,
     tab: 'ab',
   });
+  const [logModalTargetId, setLogModalTargetId] = useState<number | null | undefined>(undefined);
+  const flightRecorderRef = useRef<FlightRecorder | null>(null);
+  if (flightRecorderRef.current === null) {
+    flightRecorderRef.current = new FlightRecorder();
+  }
   const [isExporting, setIsExporting] = useState(false);
   const [exportStatus, setExportStatus] = useState<ExportStatus | null>(null);
   const exportTimerRef = useRef<number | null>(null);
@@ -195,11 +202,13 @@ function AppContent() {
 
         const events = sim.drainEvents(eventsBufRef.current);
         if (events.length > 0) {
+          flightRecorderRef.current?.recordEvents(events, snap.stats.simTime);
           vfxRef.current?.ingestEvents(events, snap.config.cameraShakeEnabled !== false);
           if (!soundEngine.isMuted()) {
             soundEngine.consumeEvents(events, listenerX, listenerY);
           }
         }
+        flightRecorderRef.current?.recordFrame(snap);
         if (!soundEngine.isMuted()) {
           const density = Math.min(1, snap.vehicles.length / 40);
           soundEngine.updateAmbientCity(density, snap.stats.environment?.rainIntensity ?? 0);
@@ -217,6 +226,7 @@ function AppContent() {
     (partial: Partial<SimConfig>) => {
       sim.updateConfig(partial);
       if ('customTopology' in partial || 'environmentId' in partial) {
+        flightRecorderRef.current?.reset();
         setSelectedVehicleId(null);
         followVehicleIdRef.current = null;
         setFollowVehicleId(null);
@@ -267,6 +277,7 @@ function AppContent() {
   const handleReset = useCallback(() => {
     sim.setPlayerVehicle(null);
     sim.reset();
+    flightRecorderRef.current?.reset();
     vfxRef.current?.reset();
     eventsBufRef.current.length = 0;
     keysRef.current.clear();
@@ -750,6 +761,7 @@ function AppContent() {
     playerVehicleId,
     onToggleFollowVehicle: handleToggleFollowVehicle,
     onTogglePlayerDrive: handleTogglePlayerDrive,
+    onFlagVehicle: (id: number) => setLogModalTargetId(id),
   };
 
   const hasActiveHazards =
@@ -819,6 +831,7 @@ function AppContent() {
             isMuted={isMuted}
             onToggleMute={handleToggleMute}
             onOpenLab={(tab) => setLabModal({ open: true, tab })}
+            onOpenLogReport={() => setLogModalTargetId(null)}
             gameplay={uiSnapshot.stats.gameplay}
             activeChallengeId={activeChallengeId}
             onSelectChallenge={handleSelectChallenge}
@@ -860,6 +873,15 @@ function AppContent() {
         onClose={() => setLabModal((prev) => ({ ...prev, open: false }))}
         config={inspectorConfig}
         phaseHistory={uiSnapshot.stats.phaseHistory}
+      />
+
+      <LogReportModal
+        open={logModalTargetId !== undefined}
+        focusVehicleId={logModalTargetId ?? null}
+        recorder={flightRecorderRef.current}
+        snapshot={snapshotRef.current}
+        seed={sim.getSeed()}
+        onClose={() => setLogModalTargetId(undefined)}
       />
 
       {exportStatus && (

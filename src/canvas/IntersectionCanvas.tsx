@@ -97,6 +97,8 @@ export interface IntersectionCanvasProps {
   onToggleFollowVehicle?: (id: number | null) => void;
   /** Forwarded to MapHudOverlay to toggle manual player drive mode. */
   onTogglePlayerDrive?: (id: number | null) => void;
+  /** Forwarded to MapHudOverlay to open Flight Recorder focused on a vehicle. */
+  onFlagVehicle?: (id: number) => void;
 }
 
 const SKID_SAMPLE_INTERVAL_SEC = 0.075;
@@ -180,6 +182,7 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
   playerVehicleId = null,
   onToggleFollowVehicle,
   onTogglePlayerDrive,
+  onFlagVehicle,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -1377,6 +1380,7 @@ export const IntersectionCanvas: React.FC<IntersectionCanvasProps> = React.memo(
         onToggleFollowVehicle={onToggleFollowVehicle}
         playerVehicleId={playerVehicleId}
         onTogglePlayerDrive={onTogglePlayerDrive}
+        onFlagVehicle={onFlagVehicle}
       />
     </div>
   );

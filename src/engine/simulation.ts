@@ -248,6 +248,10 @@ export class TrafficSimulation {
     this.rng = mulberry32(normalized);
   }
 
+  public getSeed(): number {
+    return this.rngSeed;
+  }
+
   public drainEvents(out: SimEvent[]): SimEvent[] {
     return this.eventQueue.drain(out);
   }

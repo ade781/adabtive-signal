@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Activity,
   Ambulance,
+  Bug,
   Construction,
   FlaskConical,
   MousePointer2,
@@ -31,6 +32,7 @@ export interface GameplayBarProps {
   isMuted: boolean;
   onToggleMute: () => void;
   onOpenLab: (tab: 'ab' | 'calibration') => void;
+  onOpenLogReport?: () => void;
   gameplay?: GameplayMetrics;
   activeChallengeId: string | null;
   onSelectChallenge: (id: string | null) => void;
@@ -88,6 +90,7 @@ export const GameplayBar: React.FC<GameplayBarProps> = ({
   isMuted,
   onToggleMute,
   onOpenLab,
+  onOpenLogReport,
   gameplay,
   activeChallengeId,
   onSelectChallenge,
@@ -384,6 +387,18 @@ export const GameplayBar: React.FC<GameplayBarProps> = ({
             <Target className="w-3 h-3 text-emerald-600" />
             <span>Kalibrasi</span>
           </button>
+
+          {onOpenLogReport && (
+            <button
+              type="button"
+              onClick={onOpenLogReport}
+              title="Kirim log Flight Recorder (event 1 jam + trajektori 30 detik) ke VPS atau Download JSON"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition-colors duration-100"
+            >
+              <Bug className="w-3 h-3" />
+              <span>Kirim Log</span>
+            </button>
+          )}
         </div>
       </div>
     </div>

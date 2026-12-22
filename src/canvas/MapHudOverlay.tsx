@@ -124,6 +124,7 @@ export interface MapHudOverlayProps {
   onToggleFollowVehicle?: (id: number | null) => void;
   playerVehicleId?: number | null;
   onTogglePlayerDrive?: (id: number | null) => void;
+  onFlagVehicle?: (id: number) => void;
   showResetView?: boolean;
   resetViewLabel?: string;
   onResetView?: () => void;
@@ -143,6 +144,7 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
   onToggleFollowVehicle,
   playerVehicleId = null,
   onTogglePlayerDrive,
+  onFlagVehicle,
   showResetView = false,
   resetViewLabel,
   onResetView,
@@ -472,6 +474,15 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
                             {isDriving ? 'Lepas Kemudi' : 'Kemudi WASD'}
                           </button>
                         </div>
+                        {onFlagVehicle && (
+                          <button
+                            type="button"
+                            onClick={() => onFlagVehicle(inspectedVehicle.id)}
+                            className="w-full rounded-md border border-indigo-200 bg-indigo-50 px-2 py-1 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 transition-colors duration-100"
+                          >
+                            Tandai #{inspectedVehicle.id} · Kirim Log
+                          </button>
+                        )}
                         {isDriving && (
                           <div className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-1 text-[9px] font-medium text-emerald-800 text-center leading-tight">
                             W/S gas-rem · A/D belok · Spasi rem tangan · H klakson · Esc lepas
