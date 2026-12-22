@@ -121,6 +121,7 @@ function AppContent() {
   });
   const [logModalTargetId, setLogModalTargetId] = useState<number | null | undefined>(undefined);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [controlDrawerOpen, setControlDrawerOpen] = useState(false);
   const [liveMode, setLiveMode] = useState<LiveConnectionState>('local');
   const [liveViewers, setLiveViewers] = useState(1);
   const [liveUptimeSec, setLiveUptimeSec] = useState(0);
@@ -489,13 +490,6 @@ function AppContent() {
     },
     [sim, syncAfterAction]
   );
-
-  const handleTriggerPelican = useCallback(() => {
-    sim.triggerPelicanCrossing();
-    soundEngine.playClick();
-    showExportToast({ type: 'success', message: 'Gelombang pejalan kaki Pelican diaktifkan' });
-    syncAfterAction();
-  }, [sim, syncAfterAction]);
 
   const handleClearHazards = useCallback(() => {
     if (liveModeRef.current === 'live') {
@@ -975,6 +969,8 @@ function AppContent() {
         }
         e.preventDefault();
         handleToggleRun();
+      } else if (e.key === 'Escape') {
+        setControlDrawerOpen(false);
       } else if (e.key === 'r' || e.key === 'R') {
         e.preventDefault();
         handleRequestReset();
@@ -1031,7 +1027,7 @@ function AppContent() {
     (uiSnapshot.stats.activeIncidentCount ?? 0) > 0;
 
   return (
-    <div className="min-h-screen lg:h-screen w-full flex flex-col bg-slate-50 text-slate-900 overflow-x-hidden">
+    <div className="h-[100dvh] w-full flex flex-col bg-[#F5F5F4] text-[#1C1917] overflow-hidden">
       <MemoTopBar
         activeView={activeView}
         onViewChange={setActiveView}
@@ -1051,6 +1047,8 @@ function AppContent() {
         liveViewers={liveViewers}
         liveUptimeSec={liveMode === 'live' ? liveUptimeSec : uiSnapshot.stats.simTime}
         liveStartedAtMs={liveStartedAtMs}
+        controlDrawerOpen={controlDrawerOpen}
+        onToggleControlDrawer={() => setControlDrawerOpen((o) => !o)}
       />
 
       <div className={activeView === 'draw' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
@@ -1080,48 +1078,55 @@ function AppContent() {
           onChangeOverlayLayers={handleChangeOverlayLayers}
           focusedArchetype={focusedArchetype}
           onSelectArchetype={handleSelectArchetype}
+          liveMode={liveMode}
         />
       )}
 
       {activeView === 'simulator' && (
-        <main className="flex-1 min-h-0 p-2.5 flex flex-col gap-2 overflow-y-auto">
-          <GameplayBar
-            activeTool={interactionTool}
-            onSelectTool={setInteractionTool}
-            onSpawnEmergency={() => handleSpawnEmergency()}
-            onTriggerPelican={handleTriggerPelican}
-            onClearHazards={handleClearHazards}
-            hasActiveHazards={hasActiveHazards}
-            showDiagnostics={showDiagnostics}
-            onToggleDiagnostics={() => setShowDiagnostics((d) => !d)}
-            isMuted={isMuted}
-            onToggleMute={handleToggleMute}
-            onOpenLab={(tab) => setLabModal({ open: true, tab })}
-            onOpenLogReport={() => setLogModalTargetId(null)}
-            gameplay={uiSnapshot.stats.gameplay}
-            activeChallengeId={activeChallengeId}
-            onSelectChallenge={handleSelectChallenge}
-            nearMissCount={uiSnapshot.stats.nearMissCount}
-            incidentCount={uiSnapshot.stats.incidentCount}
-            signalMode={uiSnapshot.signal.mode ?? 'auto'}
-            onSetSignalMode={handleSetSignalMode}
-            activeDirectorEventLabel={uiSnapshot.stats.activeDirectorEvent?.label ?? null}
-            activeDirectorEventRemaining={uiSnapshot.stats.activeDirectorEvent?.remainingSec}
-            directorEnabled={Boolean(inspectorConfig.directorEnabled)}
-            onToggleDirector={handleToggleDirector}
-          />
+        <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <div className="relative flex-1 min-h-0 w-full overflow-hidden">
+            <IntersectionCanvas {...sharedCanvasProps} />
 
-          <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-2.5">
-            <div className="flex-1 min-h-[360px] min-w-0">
-              <IntersectionCanvas {...sharedCanvasProps} />
-            </div>
-            <QuickSidebar
-              config={inspectorConfig}
-              onChange={handleConfigChange}
-              overlayLayers={overlayLayers}
-              onChangeOverlayLayers={handleChangeOverlayLayers}
-              onOpenSettings={() => setActiveView('settings')}
+            {/* Floating single-row Control Dock */}
+            <GameplayBar
+              activeTool={interactionTool}
+              onSelectTool={setInteractionTool}
+              onSpawnEmergency={() => handleSpawnEmergency()}
+              onClearHazards={handleClearHazards}
+              hasActiveHazards={hasActiveHazards}
+              showDiagnostics={showDiagnostics}
+              onToggleDiagnostics={() => setShowDiagnostics((d) => !d)}
+              isMuted={isMuted}
+              onToggleMute={handleToggleMute}
+              onOpenLab={(tab) => setLabModal({ open: true, tab })}
+              onOpenLogReport={() => setLogModalTargetId(null)}
+              gameplay={uiSnapshot.stats.gameplay}
+              signalMode={uiSnapshot.signal.mode ?? 'auto'}
+              onSetSignalMode={handleSetSignalMode}
+              activeDirectorEventLabel={uiSnapshot.stats.activeDirectorEvent?.label ?? null}
+              activeDirectorEventRemaining={uiSnapshot.stats.activeDirectorEvent?.remainingSec}
             />
+
+            {/* Right Slide-Over Control Drawer (closed by default) */}
+            {controlDrawerOpen && (
+              <div className="absolute inset-y-0 right-0 z-30 w-full sm:w-auto max-w-full">
+                <QuickSidebar
+                  config={inspectorConfig}
+                  onChange={handleConfigChange}
+                  overlayLayers={overlayLayers}
+                  onChangeOverlayLayers={handleChangeOverlayLayers}
+                  onOpenSettings={() => {
+                    setControlDrawerOpen(false);
+                    setActiveView('settings');
+                  }}
+                  onClose={() => setControlDrawerOpen(false)}
+                  activeChallengeId={activeChallengeId}
+                  onSelectChallenge={handleSelectChallenge}
+                  directorEnabled={Boolean(inspectorConfig.directorEnabled)}
+                  onToggleDirector={handleToggleDirector}
+                />
+              </div>
+            )}
           </div>
 
           <MemoTelemetryStrip

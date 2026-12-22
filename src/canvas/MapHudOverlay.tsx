@@ -164,7 +164,6 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
   const gameplay = liveSnap.stats.gameplay;
   const emergencyActive = Boolean(liveSnap.stats.emergencyPreemption?.active);
   const activeIncidentCount = liveSnap.stats.activeIncidentCount ?? 0;
-  const activePedestrianCount = liveSnap.stats.activePedestrianCount ?? 0;
   const activeDirectorEvent = liveSnap.stats.activeDirectorEvent ?? null;
 
   const showHudPill = Boolean(
@@ -178,8 +177,7 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
       weatherMode !== 'clear' ||
       gameplay ||
       emergencyActive ||
-      activeIncidentCount > 0 ||
-      activePedestrianCount > 0
+      activeIncidentCount > 0
   );
 
   const anyOverlayActive =
@@ -210,66 +208,49 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
 
   return (
     <>
-      {/* Top-Left Architectural Scenario HUD */}
+      {/* Top-Left Minimal Scenario Readout (Single Calm Strip) */}
       {showHudPill && (
-        <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-white/95 px-2.5 py-1.5 shadow-sm max-w-[calc(100%-220px)]">
+        <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-stone-200 bg-white px-2.5 py-1 shadow-sm text-[11px] text-stone-700 max-w-[calc(100%-160px)]">
           {(config.customTopology?.name || config.scenarioName) && (
-            <span className="text-[11px] font-semibold text-slate-800">
-              {config.customTopology?.name || config.scenarioName}
-            </span>
+            <>
+              <span className="font-semibold text-stone-900">
+                {config.customTopology?.name || config.scenarioName}
+              </span>
+              <span className="text-stone-300">|</span>
+            </>
           )}
-          <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-indigo-700 ring-1 ring-inset ring-indigo-600/20">
-            {phaseLabel}
-          </span>
-          {hasLtor && (
-            <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
-              LTOR
-            </span>
-          )}
-          {hasRhk && (
-            <span className="rounded bg-rose-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-rose-700 ring-1 ring-inset ring-rose-600/20">
-              RHK
-            </span>
-          )}
+          <span className="font-mono text-[10.5px] font-medium text-stone-800">{phaseLabel}</span>
+          {hasLtor && <span className="font-mono text-[10.5px] text-stone-500">· LTOR</span>}
+          {hasRhk && <span className="font-mono text-[10.5px] text-stone-500">· RHK</span>}
           {config.yellowBoxEnabled && (
-            <span className="rounded bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-700 ring-1 ring-inset ring-amber-600/25">
-              YELLOW BOX
-            </span>
+            <span className="font-mono text-[10.5px] text-stone-500">· YBox</span>
           )}
-          {hasMedianHud && (
-            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700 ring-1 ring-inset ring-slate-600/20">
-              Median
-            </span>
-          )}
+          {hasMedianHud && <span className="font-mono text-[10.5px] text-stone-500">· Median</span>}
           {weatherMode !== 'clear' && (
-            <span className="rounded bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-700 ring-1 ring-inset ring-sky-600/20">
-              {weatherMode === 'heavy-rain' ? 'Hujan Lebat' : 'Gerimis'}
+            <span className="font-mono text-[10.5px] font-medium text-stone-700">
+              · {weatherMode === 'heavy-rain' ? 'Hujan Lebat' : 'Gerimis'}
             </span>
           )}
           {gameplay && (
-            <span
-              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ring-1 ring-inset transition-colors duration-100 ${LOS_BADGE_CLS[gameplay.losGrade]}`}
-              title={`Skor Keseluruhan: ${Math.round(gameplay.overallScore)}`}
-            >
-              <span>LOS {gameplay.losGrade}</span>
-              <span className="opacity-70">·</span>
-              <span>{Math.round(gameplay.overallScore)}</span>
-            </span>
+            <>
+              <span className="text-stone-300">|</span>
+              <span
+                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ring-1 ring-inset ${LOS_BADGE_CLS[gameplay.losGrade]}`}
+                title={`Skor Keseluruhan: ${Math.round(gameplay.overallScore)}`}
+              >
+                LOS {gameplay.losGrade}
+              </span>
+            </>
           )}
           {emergencyActive && (
-            <span className="inline-flex items-center gap-1 rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white ring-1 ring-inset ring-blue-500 animate-pulse">
-              <span className="inline-block h-1.5 w-1.5 rounded-full bg-blue-300" />
+            <span className="inline-flex items-center gap-1 rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white animate-pulse">
+              <span className="inline-block h-1.5 w-1.5 rounded-full bg-white" />
               <span>DARURAT</span>
             </span>
           )}
           {activeIncidentCount > 0 && (
             <span className="rounded bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-800 ring-1 ring-inset ring-amber-600/35">
-              INSIDEN: {activeIncidentCount}
-            </span>
-          )}
-          {activePedestrianCount > 0 && (
-            <span className="rounded bg-teal-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-teal-700 ring-1 ring-inset ring-teal-600/25">
-              PEJALAN: {activePedestrianCount}
+              INS {activeIncidentCount}
             </span>
           )}
         </div>
@@ -350,9 +331,9 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
         </button>
       )}
 
-      {/* Ide #12: Bottom-Left Click-to-Inspect AI Brain Card */}
+      {/* Ide #12: Bottom-Left Click-to-Inspect AI Brain Card (raised cleanly above dock) */}
       {selectedVehicleId !== null && (
-        <div className="pointer-events-auto absolute bottom-11 left-3 z-10 w-[274px] max-w-[calc(100%-24px)] rounded-lg border border-slate-200 bg-white p-2.5 shadow-sm text-slate-800">
+        <div className="pointer-events-auto absolute bottom-16 lg:bottom-3 left-3 z-10 w-[274px] max-w-[calc(100%-24px)] rounded-lg border border-stone-200 bg-white p-2.5 shadow-sm text-stone-800">
           {inspectedVehicle && inspectedTraits ? (
             (() => {
               const arch = inspectedVehicle.archetype ?? inspectedTraits.archetype;
@@ -478,7 +459,7 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
                           <button
                             type="button"
                             onClick={() => onFlagVehicle(inspectedVehicle.id)}
-                            className="w-full rounded-md border border-indigo-200 bg-indigo-50 px-2 py-1 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 transition-colors duration-100"
+                            className="w-full rounded-md border border-teal-200 bg-teal-50 px-2 py-1 text-[10px] font-semibold text-teal-800 hover:bg-teal-100 transition-colors duration-100"
                           >
                             Tandai #{inspectedVehicle.id} · Kirim Log
                           </button>
@@ -745,9 +726,9 @@ export const MapHudOverlay: React.FC<MapHudOverlayProps> = React.memo(({
         </div>
       )}
 
-      {/* Ide #4: Bottom-Right Interactive Driver Archetype Legend & Spotlight Filter */}
+      {/* Bottom-Right Interactive Driver Archetype Legend & Spotlight Filter */}
       {anyOverlayActive && (
-        <div className="pointer-events-auto absolute bottom-3 right-3 z-10 flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-white/95 px-2 py-1.5 shadow-sm max-w-[390px]">
+        <div className="pointer-events-auto hidden md:flex absolute bottom-3 right-3 z-10 flex-wrap items-center gap-1 rounded-md border border-stone-200 bg-white px-2 py-1 shadow-sm max-w-[360px]">
           {ARCHETYPE_ORDER.map((arch) => {
             const isActive = focusedArchetype === arch;
             const isMuted = focusedArchetype !== null && !isActive;

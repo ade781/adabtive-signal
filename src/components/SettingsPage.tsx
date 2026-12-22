@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  Activity,
+  ArrowLeft,
   BarChart3,
   CarFront,
   CloudSun,
@@ -8,6 +8,7 @@ import {
   Grid,
   Layers,
   RotateCcw,
+  Search,
   Sliders,
   TrafficCone,
   ZoomIn,
@@ -51,48 +52,56 @@ interface SettingsPageProps {
   onChangeOverlayLayers: (layers: MapOverlayLayers) => void;
   focusedArchetype: DriverArchetype | null;
   onSelectArchetype: (arch: DriverArchetype | null) => void;
+  liveMode?: 'live' | 'reconnecting' | 'local';
 }
 
 const SECTIONS: ReadonlyArray<{
   id: SettingsSectionId;
   label: string;
   desc: string;
-  icon: React.ComponentType<{ className?: string }>;
+  keywords: string;
+  icon: React.ComponentType<{ className?: string; strokeWidth?: number | string }>;
 }> = [
   {
     id: 'display',
-    label: 'Tampilan & Layer Peta',
-    desc: 'Layer AI, grid blueprint & zoom',
+    label: 'Tampilan & Layer',
+    desc: 'Layer visual peta, modul fisika, grid, zoom, dan spotlight tipe pengendara.',
+    keywords: 'layer grid zoom heatmap spotlight radar fisika galian parkir darurat insiden trailer',
     icon: Layers,
   },
   {
     id: 'geometry',
-    label: 'Peta & Geometri Simpang',
-    desc: 'Lajur, marka, median, RHK & nama jalan',
+    label: 'Geometri Simpang',
+    desc: 'Jumlah lajur, lebar jalan, median, marka RHK, dan nama jalan tiap lengan.',
+    keywords: 'peta jalan lajur lebar median rhk yellow box nama',
     icon: Sliders,
   },
   {
     id: 'traffic',
-    label: 'Kecerdasan AI & Arus',
-    desc: '6 tipe pengendara, V2V, preset & volume',
+    label: 'Arus & AI Pengendara',
+    desc: 'Volume kendaraan, distribusi 6 tipe pengendara, disiplin, dan menyalip.',
+    keywords: 'arus volume motor mobil truk bus disiplin v2v overtaking salip profil',
     icon: CarFront,
   },
   {
     id: 'signal',
-    label: 'Lampu Lalu Lintas',
-    desc: 'Adaptif, fase, LTOR & durasi',
+    label: 'Sinyal Lampu',
+    desc: 'Mode adaptif vs fixed-time, susunan fase, durasi hijau, kuning, dan LTOR.',
+    keywords: 'lampu sinyal adaptif fixed fase hijau kuning merah ltor',
     icon: TrafficCone,
   },
   {
     id: 'environment',
     label: 'Cuaca & Jam Sibuk',
-    desc: 'Kurva NHPP 24 jam & fisika hujan',
+    desc: 'Kurva permintaan 24 jam dan dampak hujan pada gesekan ban serta jarak pandang.',
+    keywords: 'cuaca hujan gerimis cerah jam sibuk pagi sore malam',
     icon: CloudSun,
   },
   {
     id: 'analytics',
-    label: 'Analitik 6 Tipe & Laporan',
-    desc: 'Statistik per arketipe & ekspor Excel',
+    label: 'Analitik & Laporan',
+    desc: 'Statistik performa 6 tipe pengendara dan ringkasan manuver lalu lintas.',
+    keywords: 'analitik statistik laporan excel xlsx tabel frustrasi tunggu salip',
     icon: BarChart3,
   },
 ];
@@ -104,48 +113,38 @@ const OVERLAY_LAYER_ITEMS: ReadonlyArray<{
 }> = [
   {
     key: 'identity',
-    label: 'Identitas & Badge LOD',
-    desc: 'Aksen kolong sasis & lencana tipe pengendara adaptif zoom',
+    label: 'Identitas & Badge Tipe',
+    desc: 'Aksen kolong sasis dan lencana arketipe adaptif zoom.',
   },
   {
     key: 'tacticalCues',
     label: 'Keputusan Taktis AI',
-    desc: 'Busur salip, chevron yield, tahan Yellow Box, sight-cone peek, wide-swing, radar V2V',
+    desc: 'Busur salip, chevron yield, tahan Yellow Box, peek, dan radar V2V.',
   },
   {
     key: 'socialVectors',
     label: 'Vektor Interaksi Sosial',
-    desc: 'Tekanan buntutan (tailgate), handshake pindah lajur & flanking cushion',
+    desc: 'Tekanan buntutan, handshake pindah lajur, dan flanking cushion.',
   },
   {
     key: 'emotionBars',
-    label: 'Emosi & Pemulihan Stres',
-    desc: 'Bar frustrasi (>50%) & indikator pemulihan pasca-insiden',
+    label: 'Bar Frustrasi & Stres',
+    desc: 'Indikator frustrasi (>50%) dan pemulihan pasca-insiden.',
   },
   {
     key: 'frictionHeatmap',
     label: 'Heatmap Gesekan Peta',
-    desc: 'Peta panas titik rem mendadak, konflik yield & pelanggaran marka',
+    desc: 'Peta panas titik rem mendadak, konflik yield, dan pelanggaran marka.',
   },
 ];
 
-const OVERLAY_PRESET_ITEMS: ReadonlyArray<{
-  id: 'compact' | 'full' | 'off';
-  label: string;
-  desc: string;
-}> = [
-  { id: 'compact', label: 'Ringkas', desc: 'Identitas, taktis & emosi penting' },
-  { id: 'full', label: 'Penuh', desc: 'Semua 5 layer + vektor & heatmap' },
-  { id: 'off', label: 'Mati', desc: 'Peta murni tanpa overlay AI' },
-];
-
 const ARCHETYPE_DOT_COLOR: Record<DriverArchetype, string> = {
-  defensive: 'bg-emerald-500',
-  commuter: 'bg-sky-500',
-  hurried: 'bg-rose-500',
+  defensive: 'bg-teal-600',
+  commuter: 'bg-sky-600',
+  hurried: 'bg-rose-600',
   courier: 'bg-amber-500',
-  transit: 'bg-indigo-500',
-  logistics: 'bg-slate-500',
+  transit: 'bg-stone-700',
+  logistics: 'bg-stone-400',
 };
 
 function matchesOverlayPreset(a: MapOverlayLayers, b: MapOverlayLayers): boolean {
@@ -157,13 +156,6 @@ function matchesOverlayPreset(a: MapOverlayLayers, b: MapOverlayLayers): boolean
     a.frictionHeatmap === b.frictionHeatmap
   );
 }
-
-const INSPECTOR_TAB_MAP: Partial<Record<SettingsSectionId, InspectorTabId>> = {
-  geometry: 'geometry',
-  traffic: 'traffic',
-  signal: 'signal',
-  environment: 'environment',
-};
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   config,
@@ -183,327 +175,355 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onChangeOverlayLayers,
   focusedArchetype,
   onSelectArchetype,
+  liveMode = 'local',
 }) => {
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('display');
-  const inspectorTab = INSPECTOR_TAB_MAP[activeSection];
+  const [query, setQuery] = useState('');
 
-  const activeLayerCount =
-    (overlayLayers.identity ? 1 : 0) +
-    (overlayLayers.tacticalCues ? 1 : 0) +
-    (overlayLayers.socialVectors ? 1 : 0) +
-    (overlayLayers.emotionBars ? 1 : 0) +
-    (overlayLayers.frictionHeatmap ? 1 : 0);
+  const filteredSections = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return SECTIONS;
+    return SECTIONS.filter(
+      (s) =>
+        s.label.toLowerCase().includes(q) ||
+        s.desc.toLowerCase().includes(q) ||
+        s.keywords.includes(q)
+    );
+  }, [query]);
+
+  const currentMeta = SECTIONS.find((s) => s.id === activeSection) ?? SECTIONS[0];
+  const inspectorTab: InspectorTabId | null =
+    activeSection === 'geometry' ||
+    activeSection === 'traffic' ||
+    activeSection === 'signal' ||
+    activeSection === 'environment'
+      ? activeSection
+      : null;
 
   return (
-    <main className="flex-1 min-h-0 bg-slate-50 overflow-y-auto">
-      <div className="max-w-6xl mx-auto p-4 sm:p-6 space-y-4">
-        {/* Page Header */}
-        <div className="bg-white border border-slate-200 rounded-lg px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              Pusat Pengaturan & Fitur Simulasi
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Seluruh kontrol tampilan peta, layer AI pengendara, geometri simpang, sinyal, cuaca, dan analitik terpusat di sini agar layar utama tetap bersih.
-            </p>
+    <main className="flex-1 min-h-0 flex flex-col bg-[#F5F5F4] overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
+        {/* Left Navigation Rail (2-Column Console) */}
+        <aside className="w-full md:w-[252px] shrink-0 bg-white border-b md:border-b-0 md:border-r border-stone-200 flex flex-col">
+          <div className="p-3 border-b border-stone-200">
+            <label htmlFor="settings-search" className="sr-only">
+              Cari bagian pengaturan
+            </label>
+            <div className="relative">
+              <Search
+                className="w-3.5 h-3.5 text-stone-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                strokeWidth={1.75}
+              />
+              <input
+                id="settings-search"
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Cari pengaturan..."
+                className="w-full pl-8 pr-2.5 py-1.5 text-xs text-stone-900 placeholder:text-stone-400 bg-stone-50 border border-stone-200 rounded-md focus:border-teal-700 focus:bg-white transition-colors duration-100"
+              />
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={onResetDefaults}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 transition-colors duration-100"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Reset Default
-            </button>
-            <button
-              type="button"
-              onClick={onDownloadReport}
-              disabled={isExporting}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 disabled:opacity-50 transition-colors duration-100"
-            >
-              <Download className="w-3.5 h-3.5" />
-              {isExporting ? 'Mengekspor...' : 'Report .xlsx'}
-            </button>
-            <button
-              type="button"
-              onClick={onBackToSimulator}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-slate-900 text-white hover:bg-slate-800 transition-colors duration-100"
-            >
-              <Activity className="w-3.5 h-3.5" />
-              Kembali ke Simulasi
-            </button>
-          </div>
-        </div>
 
-        {/* 2-Column Settings Body */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          {/* Left Category Navigation */}
           <nav
-            aria-label="Kategori Pengaturan"
-            className="lg:col-span-3 bg-white border border-slate-200 rounded-lg p-2 space-y-1"
+            aria-label="Kategori pengaturan"
+            className="flex md:flex-col gap-0.5 p-2 overflow-x-auto md:overflow-y-auto flex-1"
           >
-            {SECTIONS.map((sec) => {
-              const Icon = sec.icon;
-              const active = activeSection === sec.id;
-              return (
-                <button
-                  key={sec.id}
-                  type="button"
-                  onClick={() => setActiveSection(sec.id)}
-                  className={`w-full text-left flex items-start gap-2.5 px-3 py-2.5 rounded-md border transition-colors duration-100 ${
-                    active
-                      ? 'bg-slate-900 text-white border-slate-900'
-                      : 'bg-white text-slate-700 border-transparent hover:bg-slate-50'
-                  }`}
-                >
-                  <Icon
-                    className={`w-4 h-4 mt-0.5 shrink-0 ${
-                      active ? 'text-white' : 'text-slate-500'
+            {filteredSections.length === 0 ? (
+              <div className="px-2.5 py-4 text-xs text-stone-500">
+                Tidak ada bagian yang cocok dengan &ldquo;{query}&rdquo;.
+              </div>
+            ) : (
+              filteredSections.map((sec) => {
+                const Icon = sec.icon;
+                const active = activeSection === sec.id;
+                return (
+                  <button
+                    key={sec.id}
+                    type="button"
+                    aria-current={active ? 'page' : undefined}
+                    onClick={() => setActiveSection(sec.id)}
+                    className={`flex items-center gap-2.5 px-2.5 py-2 rounded-md text-left whitespace-nowrap shrink-0 md:shrink transition-colors duration-100 border-l-2 ${
+                      active
+                        ? 'bg-teal-50/70 text-teal-900 border-teal-700 font-semibold'
+                        : 'text-stone-700 border-transparent hover:bg-stone-50 hover:text-stone-900 font-medium'
                     }`}
-                  />
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold leading-tight">{sec.label}</div>
-                    <div
-                      className={`text-[10px] mt-0.5 leading-snug ${
-                        active ? 'text-slate-300' : 'text-slate-500'
-                      }`}
-                    >
-                      {sec.desc}
-                    </div>
-                  </div>
-                </button>
-              );
-            })}
+                  >
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${active ? 'text-teal-700' : 'text-stone-400'}`}
+                      strokeWidth={1.75}
+                    />
+                    <span className="text-xs">{sec.label}</span>
+                  </button>
+                );
+              })
+            )}
           </nav>
 
-          {/* Right Content Panel */}
-          <div className="lg:col-span-9 min-w-0 space-y-4">
+          {/* Compact Live Connection Footer inside Rail */}
+          <div className="hidden md:flex items-center justify-between px-3.5 py-2.5 border-t border-stone-200 bg-stone-50 text-[11px] text-stone-600">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  liveMode === 'live'
+                    ? 'bg-teal-600'
+                    : liveMode === 'reconnecting'
+                      ? 'bg-amber-500'
+                      : 'bg-stone-400'
+                }`}
+              />
+              {liveMode === 'live'
+                ? 'Tersinkronisasi LIVE'
+                : liveMode === 'reconnecting'
+                  ? 'Menyambung ulang'
+                  : 'Mode Lokal'}
+            </span>
+            <span className="font-mono tabular-nums text-stone-500">
+              {stats.totalExitedAllTime} keluar
+            </span>
+          </div>
+        </aside>
+
+        {/* Right Content Area (Spacious, Hairline Dividers, Zero Nested Cards) */}
+        <div className="flex-1 min-w-0 overflow-y-auto bg-white md:bg-[#FAFAF9]">
+          <div className="max-w-3xl mx-auto px-5 py-6 md:px-8 md:py-8 space-y-6">
+            {/* Section Header */}
+            <div className="border-b border-stone-200 pb-4">
+              <h2 className="text-xl font-bold tracking-tight text-stone-900">
+                {currentMeta.label}
+              </h2>
+              <p className="text-sm text-stone-600 mt-1">{currentMeta.desc}</p>
+            </div>
+
             {activeSection === 'display' && (
-              <div className="space-y-4">
+              <div className="divide-y divide-stone-200">
                 {/* Layer AI Peta */}
-                <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+                <section className="pb-6 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h3 className="text-sm font-semibold text-slate-900">
-                        Layer Visualisasi Kecerdasan Pengendara di Peta
-                      </h3>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        Pilih seberapa detail informasi AI yang ditampilkan langsung di atas kanvas simulasi.
+                      <h3 className="text-sm font-semibold text-stone-900">Layer Overlay Peta</h3>
+                      <p className="text-xs text-stone-500 mt-0.5">
+                        Atur informasi visual AI yang ditampilkan di atas kanvas simpang.
                       </p>
                     </div>
-                    <span className="text-xs font-mono tabular-nums px-2 py-1 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
-                      {activeLayerCount}/5 layer aktif
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    {OVERLAY_PRESET_ITEMS.map((preset) => {
-                      const active = matchesOverlayPreset(
-                        overlayLayers,
-                        MAP_OVERLAY_PRESETS[preset.id]
-                      );
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() =>
-                            onChangeOverlayLayers({ ...MAP_OVERLAY_PRESETS[preset.id] })
-                          }
-                          className={`text-left px-3.5 py-2.5 rounded-lg border transition-colors duration-100 ${
-                            active
-                              ? 'bg-slate-900 text-white border-slate-900'
-                              : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
-                          }`}
-                        >
-                          <div className="text-xs font-semibold">{preset.label}</div>
-                          <div
-                            className={`text-[11px] mt-0.5 ${
-                              active ? 'text-slate-300' : 'text-slate-500'
+                    <div className="flex items-center bg-stone-100 p-0.5 rounded-md border border-stone-200">
+                      {(
+                        [
+                          { id: 'compact', label: 'Ringkas' },
+                          { id: 'full', label: 'Penuh' },
+                          { id: 'off', label: 'Mati' },
+                        ] as const
+                      ).map((p) => {
+                        const active = matchesOverlayPreset(
+                          overlayLayers,
+                          MAP_OVERLAY_PRESETS[p.id]
+                        );
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => onChangeOverlayLayers({ ...MAP_OVERLAY_PRESETS[p.id] })}
+                            className={`px-2.5 py-1 rounded text-xs font-medium transition-colors duration-100 ${
+                              active
+                                ? 'bg-stone-900 text-white'
+                                : 'text-stone-600 hover:text-stone-900'
                             }`}
                           >
-                            {preset.desc}
-                          </div>
-                        </button>
-                      );
-                    })}
+                            {p.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-slate-100">
-                    {OVERLAY_LAYER_ITEMS.map((item) => {
-                      const checked = overlayLayers[item.key];
-                      return (
-                        <label
-                          key={item.key}
-                          className="flex items-start justify-between gap-3 p-3 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-50 cursor-pointer transition-colors duration-100"
-                        >
-                          <div>
-                            <div className="text-xs font-semibold text-slate-800">{item.label}</div>
-                            <div className="text-[11px] text-slate-500 mt-0.5">{item.desc}</div>
-                          </div>
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) =>
-                              onChangeOverlayLayers({
-                                ...overlayLayers,
-                                [item.key]: e.target.checked,
-                              })
-                            }
-                            className="mt-0.5 w-4 h-4 accent-indigo-600 rounded cursor-pointer shrink-0 transition-colors duration-100"
-                          />
-                        </label>
-                      );
-                    })}
+                  <div className="divide-y divide-stone-100">
+                    {OVERLAY_LAYER_ITEMS.map((item) => (
+                      <label
+                        key={item.key}
+                        className="flex items-center justify-between gap-4 py-2.5 cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-stone-900">{item.label}</div>
+                          <div className="text-[11px] text-stone-500 mt-0.5">{item.desc}</div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={overlayLayers[item.key]}
+                          onChange={(e) =>
+                            onChangeOverlayLayers({
+                              ...overlayLayers,
+                              [item.key]: e.target.checked,
+                            })
+                          }
+                          className="w-4 h-4 accent-teal-700 rounded shrink-0 cursor-pointer transition-colors duration-100"
+                        />
+                      </label>
+                    ))}
                   </div>
                 </section>
 
-                {/* Viewport, Grid & Sorotan Arketipe */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
-                    <h3 className="text-sm font-semibold text-slate-900">
-                      Kanvas, Zoom & Grid Blueprint
-                    </h3>
+                {/* Grid, Zoom & Modul Fisika */}
+                <section className="py-6 space-y-4">
+                  <h3 className="text-sm font-semibold text-stone-900">
+                    Kanvas & Modul Fisika
+                  </h3>
 
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
                     <div className="space-y-2">
                       <div className="flex items-center justify-between text-xs">
-                        <span className="flex items-center gap-1.5 font-medium text-slate-700">
-                          <ZoomIn className="w-3.5 h-3.5 text-slate-500" />
-                          Tingkat Zoom Peta
+                        <span className="inline-flex items-center gap-1.5 font-medium text-stone-800">
+                          <ZoomIn className="w-3.5 h-3.5 text-stone-500" strokeWidth={1.75} />
+                          Zoom Kanvas
                         </span>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono tabular-nums font-semibold text-slate-900">
-                            {Math.round(zoom * 100)}%
-                          </span>
-                          <button
-                            type="button"
-                            onClick={onZoomReset}
-                            className="px-2 py-0.5 text-[11px] rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 transition-colors duration-100"
-                          >
-                            Reset 100%
-                          </button>
-                        </div>
+                        <span className="font-mono tabular-nums font-semibold text-stone-900">
+                          {Math.round(zoom * 100)}%
+                        </span>
                       </div>
                       <input
                         type="range"
-                        min={0.6}
-                        max={2.4}
-                        step={0.1}
-                        value={zoom}
-                        onChange={(e) => onZoomChange(parseFloat(e.target.value))}
-                        className="w-full accent-slate-900 cursor-pointer transition-colors duration-100"
+                        min={50}
+                        max={260}
+                        step={5}
+                        value={Math.round(zoom * 100)}
+                        onChange={(e) => onZoomChange(parseInt(e.target.value, 10) / 100)}
+                        className="w-full cursor-pointer transition-colors duration-100"
                       />
-                      <p className="text-[11px] text-slate-500">
-                        Di peta utama Anda juga bisa langsung scroll mouse untuk zoom dan drag untuk menggeser peta.
-                      </p>
+                      <button
+                        type="button"
+                        onClick={onZoomReset}
+                        className="text-[11px] font-medium text-teal-700 hover:underline transition-colors duration-100"
+                      >
+                        Reset zoom ke 100%
+                      </button>
                     </div>
 
-                    <label className="flex items-center justify-between gap-3 p-3 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
-                      <div className="flex items-center gap-2">
-                        <Grid className="w-4 h-4 text-slate-600" />
-                        <div>
-                          <div className="text-xs font-semibold text-slate-800">
-                            Blueprint Grid (10m)
-                          </div>
-                          <div className="text-[11px] text-slate-500">
-                            Tampilkan garis kisi skala meter di latar peta
-                          </div>
+                    <div className="flex items-center justify-between gap-4 py-1">
+                      <div>
+                        <div className="inline-flex items-center gap-1.5 text-xs font-medium text-stone-900">
+                          <Grid className="w-3.5 h-3.5 text-stone-500" strokeWidth={1.75} />
+                          Grid Referensi
+                        </div>
+                        <div className="text-[11px] text-stone-500 mt-0.5">
+                          Tampilkan garis skala meter pada kanvas peta.
                         </div>
                       </div>
                       <input
                         type="checkbox"
                         checked={showGrid}
                         onChange={onToggleGrid}
-                        className="w-4 h-4 accent-slate-900 rounded cursor-pointer transition-colors duration-100"
+                        className="w-4 h-4 accent-teal-700 rounded shrink-0 cursor-pointer transition-colors duration-100"
                       />
-                    </label>
-
-                    <div className="pt-2 border-t border-slate-100 space-y-2">
-                      <div className="text-xs font-semibold text-slate-800">
-                        Modul Realisme & Fisika
-                      </div>
-                      <div className="grid grid-cols-1 gap-1.5">
-                        {(
-                          [
-                            { key: 'sideFrictionEnabled', label: 'Hambatan Samping (Parkir Bahu / Galian)' },
-                            { key: 'emergencyEnabled', label: 'Kendaraan Darurat & Preemption' },
-                            { key: 'incidentsEnabled', label: 'Near-Miss TTC & Insiden Jalan' },
-                            { key: 'articulationEnabled', label: 'Artikulasi Trailer Kendaraan Berat' },
-                          ] as const
-                        ).map((opt) => (
-                          <label
-                            key={opt.key}
-                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border border-slate-200 bg-slate-50/70 text-[11px] text-slate-700 cursor-pointer hover:bg-slate-50 transition-colors duration-100"
-                          >
-                            <span>{opt.label}</span>
-                            <input
-                              type="checkbox"
-                              checked={config[opt.key] !== false}
-                              onChange={(e) => onChangeConfig({ [opt.key]: e.target.checked })}
-                              className="w-3.5 h-3.5 accent-indigo-600 rounded cursor-pointer transition-colors duration-100"
-                            />
-                          </label>
-                        ))}
-                      </div>
                     </div>
-                  </section>
+                  </div>
 
-                  <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-sm font-semibold text-slate-900">
-                        Sorotan Tipe Pengendara (Spotlight)
+                  <div className="divide-y divide-stone-100 pt-2">
+                    {(
+                      [
+                        {
+                          key: 'sideFrictionEnabled',
+                          label: 'Hambatan Samping (Parkir Bahu / Galian)',
+                          desc: 'Kendaraan parkir bahu dan galian jalan buatan operator.',
+                        },
+                        {
+                          key: 'microHazardsEnabled',
+                          label: 'Gangguan Permukaan Jalan',
+                          desc: 'Lubang, genangan air, dan polisi tidur lokal di lengan jalan.',
+                        },
+                        {
+                          key: 'emergencyEnabled',
+                          label: 'Kendaraan Darurat & Preemption',
+                          desc: 'Prioritas hijau otomatis untuk ambulans dan pemadam.',
+                        },
+                        {
+                          key: 'incidentsEnabled',
+                          label: 'Near-Miss TTC & Insiden Jalan',
+                          desc: 'Deteksi nyaris tabrak dan gangguan tabrakan ringan.',
+                        },
+                        {
+                          key: 'articulationEnabled',
+                          label: 'Artikulasi Trailer Kendaraan Berat',
+                          desc: 'Simulasi gandengan belakang untuk truk panjang.',
+                        },
+                      ] as const
+                    ).map((opt) => (
+                      <label
+                        key={opt.key}
+                        className="flex items-center justify-between gap-4 py-2.5 cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-stone-900">{opt.label}</div>
+                          <div className="text-[11px] text-stone-500 mt-0.5">{opt.desc}</div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={config[opt.key] !== false}
+                          onChange={(e) => onChangeConfig({ [opt.key]: e.target.checked })}
+                          className="w-4 h-4 accent-teal-700 rounded shrink-0 cursor-pointer transition-colors duration-100"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </section>
+
+                {/* Spotlight Tipe Pengendara */}
+                <section className="pt-6 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-stone-900">
+                        Spotlight Tipe Pengendara
                       </h3>
-                      {focusedArchetype && (
+                      <p className="text-xs text-stone-500 mt-0.5">
+                        Pilih satu tipe untuk menonjolkan pergerakannya di peta.
+                      </p>
+                    </div>
+                    {focusedArchetype && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectArchetype(null)}
+                        className="text-xs font-medium text-teal-700 hover:underline transition-colors duration-100"
+                      >
+                        Tampilkan Semua
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {ARCHETYPE_ORDER.map((arch) => {
+                      const meta = ARCHETYPE_TRAITS[arch];
+                      const active = focusedArchetype === arch;
+                      return (
                         <button
+                          key={arch}
                           type="button"
-                          onClick={() => onSelectArchetype(null)}
-                          className="text-[11px] font-medium text-indigo-700 hover:underline transition-colors duration-100"
+                          aria-pressed={active}
+                          onClick={() => onSelectArchetype(active ? null : arch)}
+                          className={`flex items-center gap-2 px-3 py-2 rounded-md border text-left transition-colors duration-100 ${
+                            active
+                              ? 'bg-stone-900 text-white border-stone-900'
+                              : 'bg-white text-stone-800 border-stone-200 hover:bg-stone-50'
+                          }`}
                         >
-                          Tampilkan Semua
-                        </button>
-                      )}
-                    </div>
-                    <p className="text-xs text-slate-500">
-                      Pilih satu tipe untuk menonjolkan perilakunya di peta dan meredupkan tipe lainnya.
-                    </p>
-                    <div className="grid grid-cols-2 gap-2">
-                      {ARCHETYPE_ORDER.map((arch) => {
-                        const meta = ARCHETYPE_TRAITS[arch];
-                        const active = focusedArchetype === arch;
-                        return (
-                          <button
-                            key={arch}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() => onSelectArchetype(active ? null : arch)}
-                            className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-left transition-colors duration-100 ${
-                              active
-                                ? 'bg-slate-900 text-white border-slate-900'
-                                : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
-                            }`}
-                          >
-                            <span
-                              className={`w-2.5 h-2.5 rounded-full shrink-0 ${ARCHETYPE_DOT_COLOR[arch]}`}
-                            />
-                            <div className="min-w-0">
-                              <div className="text-xs font-mono font-semibold leading-none">
-                                {meta.shortBadge}
-                              </div>
-                              <div
-                                className={`text-[10px] truncate mt-0.5 ${
-                                  active ? 'text-slate-300' : 'text-slate-500'
-                                }`}
-                              >
-                                {meta.label}
-                              </div>
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${ARCHETYPE_DOT_COLOR[arch]}`}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-mono font-semibold leading-none">
+                              {meta.shortBadge}
                             </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </section>
-                </div>
+                            <div
+                              className={`text-[10.5px] truncate mt-0.5 ${
+                                active ? 'text-stone-300' : 'text-stone-500'
+                              }`}
+                            >
+                              {meta.label}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
               </div>
             )}
 
@@ -520,56 +540,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             )}
 
             {activeSection === 'analytics' && (
-              <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-900">
-                      Analitik Perilaku 6 Tipe Pengendara
-                    </h3>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Klik baris mana pun untuk mengaktifkan Spotlight Filter tipe tersebut di peta.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono tabular-nums">
-                    <span className="px-2 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200">
-                      Salip: {stats.carOvertakeCount ?? 0}
-                    </span>
-                    <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
-                      Lawan: {stats.oncomingOvertakeCount ?? 0}
-                    </span>
-                    <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
-                      Yield: {stats.yieldConflictCount ?? 0}
-                    </span>
-                    <span className="px-2 py-0.5 rounded bg-yellow-50 text-yellow-800 border border-yellow-300">
-                      YBox: {stats.yellowBoxHoldCount ?? 0}
-                    </span>
-                    <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
-                      Marka: {stats.markingCrossCount ?? 0}
-                    </span>
-                    <span className="px-2 py-0.5 rounded bg-orange-50 text-orange-800 border border-orange-200">
-                      Mundur: {stats.reverseRecoveryCount ?? 0}
-                    </span>
-                  </div>
+              <div className="space-y-6">
+                {/* Summary Counters (No Rainbow Pills) */}
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-3 border-b border-stone-200 pb-5 font-mono tabular-nums">
+                  {[
+                    { label: 'Salip', value: stats.carOvertakeCount ?? 0 },
+                    { label: 'Lawan', value: stats.oncomingOvertakeCount ?? 0 },
+                    { label: 'Yield', value: stats.yieldConflictCount ?? 0 },
+                    { label: 'Yellow Box', value: stats.yellowBoxHoldCount ?? 0 },
+                    { label: 'Marka', value: stats.markingCrossCount ?? 0 },
+                    { label: 'Mundur', value: stats.reverseRecoveryCount ?? 0 },
+                  ].map((m) => (
+                    <div key={m.label}>
+                      <div className="font-sans text-[11px] text-stone-500">{m.label}</div>
+                      <div className="text-lg font-bold text-stone-900 mt-0.5">{m.value}</div>
+                    </div>
+                  ))}
                 </div>
 
                 {stats.driverStats ? (
-                  <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                  <div className="overflow-x-auto bg-white border border-stone-200 rounded-lg">
                     <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
                       <thead>
-                        <tr className="bg-slate-50 border-b border-slate-200 font-sans text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                          <th className="py-2 px-3">Arketipe</th>
-                          <th className="py-2 px-2 text-right">Aktif</th>
-                          <th className="py-2 px-2 text-right">Keluar</th>
-                          <th className="py-2 px-2 text-right">Tunggu</th>
-                          <th className="py-2 px-2 text-right">Kecepatan</th>
-                          <th className="py-2 px-2 text-right">Salip</th>
-                          <th className="py-2 px-2 text-right">Marka</th>
-                          <th className="py-2 px-2 text-right">Rem Keras</th>
-                          <th className="py-2 px-2 text-right">Yield / H-Shake</th>
-                          <th className="py-2 px-3 text-right">Frustrasi</th>
+                        <tr className="bg-stone-50 border-b border-stone-200 font-sans text-[11px] font-semibold text-stone-600">
+                          <th className="py-2.5 px-3">Arketipe</th>
+                          <th className="py-2.5 px-2 text-right">Aktif</th>
+                          <th className="py-2.5 px-2 text-right">Keluar</th>
+                          <th className="py-2.5 px-2 text-right">Tunggu</th>
+                          <th className="py-2.5 px-2 text-right">Kecepatan</th>
+                          <th className="py-2.5 px-2 text-right">Salip</th>
+                          <th className="py-2.5 px-2 text-right">Rem Keras</th>
+                          <th className="py-2.5 px-3 text-right">Frustrasi</th>
                         </tr>
                       </thead>
-                      <tbody>
+                      <tbody className="divide-y divide-stone-100">
                         {ARCHETYPE_ORDER.map((arch) => {
                           const st = stats.driverStats?.[arch];
                           if (!st) return null;
@@ -581,49 +585,43 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                             <tr
                               key={arch}
                               onClick={() => onSelectArchetype(isFocused ? null : arch)}
-                              className={`border-b border-slate-100 last:border-b-0 cursor-pointer transition-colors duration-100 ${
-                                isFocused ? 'bg-indigo-50/70' : 'hover:bg-slate-50'
+                              className={`cursor-pointer transition-colors duration-100 ${
+                                isFocused ? 'bg-teal-50/70' : 'hover:bg-stone-50'
                               }`}
                             >
-                              <td className="py-2 px-3 font-sans">
+                              <td className="py-2.5 px-3 font-sans">
                                 <span className="inline-flex items-center gap-2">
                                   <span
-                                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${ARCHETYPE_DOT_COLOR[arch]}`}
+                                    className={`w-2 h-2 rounded-full shrink-0 ${ARCHETYPE_DOT_COLOR[arch]}`}
                                   />
-                                  <span className="font-mono font-semibold text-slate-900">
+                                  <span className="font-mono font-semibold text-stone-900">
                                     {meta.shortBadge}
                                   </span>
-                                  <span className="text-slate-600">{meta.label}</span>
+                                  <span className="text-stone-600">{meta.label}</span>
                                 </span>
                               </td>
-                              <td className="py-2 px-2 text-right text-slate-800">{st.activeCount}</td>
-                              <td className="py-2 px-2 text-right font-semibold text-slate-900">
+                              <td className="py-2.5 px-2 text-right text-stone-700">{st.activeCount}</td>
+                              <td className="py-2.5 px-2 text-right font-semibold text-stone-900">
                                 {st.exited}
                               </td>
-                              <td className="py-2 px-2 text-right text-slate-700">
+                              <td className="py-2.5 px-2 text-right text-stone-700">
                                 {st.avgWait.toFixed(1)}s
                               </td>
-                              <td className="py-2 px-2 text-right text-slate-700">
-                                {avgSpeedKmh} km/h
+                              <td className="py-2.5 px-2 text-right text-stone-700">
+                                {avgSpeedKmh} km/j
                               </td>
-                              <td className="py-2 px-2 text-right text-slate-700">{st.overtakes}</td>
-                              <td className="py-2 px-2 text-right text-slate-700">
-                                {st.markingCrosses}
-                              </td>
-                              <td className="py-2 px-2 text-right text-slate-700">
+                              <td className="py-2.5 px-2 text-right text-stone-700">{st.overtakes}</td>
+                              <td className="py-2.5 px-2 text-right text-stone-700">
                                 {st.hardBrakes ?? 0}
                               </td>
-                              <td className="py-2 px-2 text-right text-slate-700">
-                                {st.yieldsGiven ?? 0} / {st.handshakes ?? 0}
-                              </td>
-                              <td className="py-2 px-3 text-right">
+                              <td className="py-2.5 px-3 text-right">
                                 <span
                                   className={
                                     avgFrustPct >= 55
                                       ? 'text-rose-700 font-semibold'
                                       : avgFrustPct >= 30
-                                      ? 'text-amber-700'
-                                      : 'text-slate-700'
+                                        ? 'text-amber-700'
+                                        : 'text-stone-700'
                                   }
                                 >
                                   {avgFrustPct}%
@@ -636,15 +634,48 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </table>
                   </div>
                 ) : (
-                  <p className="text-xs text-slate-500">
-                    Menunggu data simulasi per tipe pengendara...
-                  </p>
+                  <div className="py-10 text-center text-xs text-stone-500 border border-dashed border-stone-300 rounded-lg">
+                    Belum ada data statistik per arketipe. Jalankan simulasi terlebih dahulu.
+                  </div>
                 )}
-              </section>
+              </div>
             )}
           </div>
         </div>
       </div>
+
+      {/* Sticky Bottom Action Bar */}
+      <footer className="shrink-0 bg-white border-t border-stone-200 px-4 md:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={onResetDefaults}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-stone-600 hover:bg-stone-100 hover:text-stone-900 transition-colors duration-100"
+        >
+          <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
+          <span>Reset Default</span>
+        </button>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onDownloadReport}
+            disabled={isExporting}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-white text-stone-700 border border-stone-300 hover:bg-stone-50 disabled:opacity-50 transition-colors duration-100"
+          >
+            <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <span>{isExporting ? 'Mengekspor...' : 'Report .xlsx'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onBackToSimulator}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-semibold bg-teal-700 text-white hover:bg-teal-800 transition-colors duration-100"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <span>Kembali ke Simulasi</span>
+          </button>
+        </div>
+      </footer>
     </main>
   );
 };

@@ -142,8 +142,8 @@ export const LogReportModal: React.FC<LogReportModalProps> = ({
       <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden">
         <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
-              <Bug className="w-4 h-4" />
+            <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-teal-50 text-teal-700">
+              <Bug className="w-4 h-4" strokeWidth={1.75} />
             </span>
             <div className="min-w-0">
               <h2 id="log-report-title" className="text-sm font-semibold text-slate-900 truncate">
@@ -198,7 +198,7 @@ export const LogReportModal: React.FC<LogReportModalProps> = ({
                   ? `Contoh: kendaraan #${focusVehicleId} nyangkut / meliuk aneh saat belok kanan`
                   : 'Contoh: antrean barat macet di tengah kotak saat lampu kuning'
               }
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 transition-colors duration-100 resize-none"
+              className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs text-stone-900 placeholder:text-stone-400 focus:border-teal-700 focus:outline-none focus:ring-1 focus:ring-teal-700 transition-colors duration-100 resize-none"
             />
           </div>
 
@@ -242,7 +242,7 @@ export const LogReportModal: React.FC<LogReportModalProps> = ({
               type="button"
               onClick={handleSendToVps}
               disabled={status.kind === 'sending'}
-              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60 transition-colors duration-100"
+              className="inline-flex items-center gap-1.5 rounded-md bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60 transition-colors duration-100"
             >
               <Send className="w-3.5 h-3.5" />
               <span>{status.kind === 'sending' ? 'Mengirim...' : 'Kirim ke VPS'}</span>

@@ -1,5 +1,5 @@
-import React from 'react';
-import { resolveAssetUrl } from '../canvas/assetLoader';
+import React, { useEffect, useState } from 'react';
+import { ChevronDown, ChevronUp, X } from 'lucide-react';
 import { CompiledTopology } from '../engine/topologyTypes';
 import { ArmId, SignalState, SimStats } from '../engine/types';
 import { evaluateLos } from '../utils/trafficMetrics';
@@ -10,16 +10,6 @@ interface TelemetryStripProps {
   armNames?: Partial<Record<ArmId, string>>;
   compiledTopology?: CompiledTopology;
 }
-
-const LOS_BADGE_CLASS: Record<string, string> = {
-  A: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-  B: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-  C: 'bg-amber-50 text-amber-700 border-amber-200',
-  D: 'bg-amber-50 text-amber-700 border-amber-200',
-  E: 'bg-rose-50 text-rose-700 border-rose-200',
-  F: 'bg-rose-50 text-rose-700 border-rose-200',
-  '-': 'bg-slate-100 text-slate-500 border-slate-200',
-};
 
 const ARM_SHORT: Record<string, string> = {
   north: 'U',
@@ -35,262 +25,249 @@ const ARM_FULL: Record<string, string> = {
   west: 'Barat',
 };
 
-function MixBar({ motor, car, heavy }: { motor: number; car: number; heavy: number }) {
-  const total = motor + car + heavy;
-  if (total === 0) return <div className="w-full h-1 rounded-full bg-slate-100 mt-1.5" />;
-  return (
-    <div className="w-full h-1 rounded-full bg-slate-100 overflow-hidden flex mt-1.5">
-      <div className="bg-amber-500 h-full" style={{ width: `${(motor / total) * 100}%` }} />
-      <div className="bg-slate-800 h-full" style={{ width: `${(car / total) * 100}%` }} />
-      <div className="bg-teal-600 h-full" style={{ width: `${(heavy / total) * 100}%` }} />
-    </div>
-  );
-}
+const LOS_STYLE: Record<string, string> = {
+  A: 'bg-teal-50 text-teal-800 border-teal-200',
+  B: 'bg-teal-50 text-teal-800 border-teal-200',
+  C: 'bg-amber-50 text-amber-800 border-amber-200',
+  D: 'bg-amber-50 text-amber-800 border-amber-200',
+  E: 'bg-rose-50 text-rose-800 border-rose-200',
+  F: 'bg-rose-50 text-rose-800 border-rose-200',
+  '-': 'bg-stone-100 text-stone-600 border-stone-200',
+};
 
+/**
+ * Single-row compact KPI Ticker (42px) replacing the 4 identical card grid.
+ * Period history opens on demand in a clean docked popover above the ticker.
+ */
 export const TelemetryStrip: React.FC<TelemetryStripProps> = ({
   stats,
   signal,
   armNames,
   compiledTopology,
 }) => {
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyTab, setHistoryTab] = useState<'phase' | 'cycle'>('phase');
+
+  useEffect(() => {
+    if (!historyOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setHistoryOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [historyOpen]);
+
   const hasExitedData = stats.totalExitedAllTime > 0;
   const losEval = evaluateLos(stats.avgWaitTime, stats.totalExitedAllTime);
-  const los = {
-    grade: losEval.grade,
-    label: losEval.fullText,
-    className: LOS_BADGE_CLASS[losEval.grade] ?? LOS_BADGE_CLASS['-'],
+  const activePhaseLabel =
+    signal.multiPhase?.activePhaseLabel || ARM_FULL[signal.activeArm] || signal.activeArm;
+
+  const arms = compiledTopology?.armOrder ?? (['north', 'east', 'south', 'west'] as const);
+  const queueLabel = (armId: string) => {
+    const customName = compiledTopology?.armsById[armId]?.def.label;
+    if (armId in ARM_SHORT) return ARM_SHORT[armId];
+    return (customName ?? armNames?.[armId as ArmId] ?? armId).slice(0, 2).toUpperCase();
   };
 
-  const phaseCount = signal.multiPhase?.phaseCount ?? 4;
-  const activePhaseLabel = signal.multiPhase?.activePhaseLabel ?? ARM_FULL[signal.activeArm] ?? signal.activeArm;
-
-  const armEntries =
-    compiledTopology && compiledTopology.armOrder.length > 0
-      ? compiledTopology.armOrder.map((id, idx) => ({
-        id,
-        short: ARM_SHORT[id] ?? `L${idx + 1}`,
-        full: compiledTopology.armsById[id]?.def.label || ARM_FULL[id] || `Lengan ${idx + 1}`,
-        count: stats.queueByArmId?.[id] ?? (stats.queueByArm[id as ArmId] ?? 0),
-      }))
-      : (['north', 'east', 'south', 'west'] as const).map((arm) => ({
-        id: arm,
-        short: ARM_SHORT[arm],
-        full: armNames?.[arm]?.trim() ? `${ARM_FULL[arm]}: ${armNames[arm]}` : ARM_FULL[arm],
-        count: stats.queueByArm[arm],
-      }));
-
-  const isDynamicTime = stats.environment && stats.environment.timeMode !== 'static';
-  const displayedThroughput = isDynamicTime && stats.rollingThroughputPerHour !== undefined
-    ? stats.rollingThroughputPerHour
-    : stats.throughputPerHour;
-
   return (
-    <div className="flex flex-col gap-2 shrink-0">
-      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 shrink-0">
-        {/* Card 1: Per-Phase Exited */}
-        <div className="bg-white border border-slate-200 rounded-lg p-2.5 flex flex-col justify-between">
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 truncate">
-              <img src={resolveAssetUrl('/assets/ui/icon-throughput.svg')} alt="" className="w-3.5 h-3.5 opacity-75 shrink-0" />
-              <span className="truncate">Fase ({activePhaseLabel})</span>
-            </span>
-            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
-              1 FASE
-            </span>
-          </div>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-xl font-mono tabular-nums font-bold text-slate-900">
-              {stats.currentPhaseExited.total}
-            </span>
-            <span className="text-[11px] text-slate-500">kendaraan</span>
-          </div>
-          <MixBar
-            motor={stats.currentPhaseExited.motor}
-            car={stats.currentPhaseExited.car}
-            heavy={stats.currentPhaseExited.heavy}
-          />
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-600">
-            <span>Motor <strong className="text-slate-900">{stats.currentPhaseExited.motor}</strong></span>
-            <span>Mobil <strong className="text-slate-900">{stats.currentPhaseExited.car}</strong></span>
-            <span>Berat <strong className="text-slate-900">{stats.currentPhaseExited.heavy}</strong></span>
-          </div>
-        </div>
-
-        {/* Card 2: Per-Cycle Exited + Smart AI Activity Counters */}
-        <div className="bg-white border border-slate-200 rounded-lg p-2.5 flex flex-col justify-between">
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 truncate">
-              <img src={resolveAssetUrl('/assets/ui/icon-cycle.svg')} alt="" className="w-3.5 h-3.5 opacity-75 shrink-0" />
-              Siklus #{signal.cycleNumber}
-            </span>
-            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 shrink-0">
-              {phaseCount} FASE
-            </span>
-          </div>
-          <div className="mt-1 flex items-baseline gap-1.5">
-            <span className="text-xl font-mono tabular-nums font-bold text-slate-900">
-              {stats.currentCycleExited.total}
-            </span>
-            <span className="text-[11px] text-slate-500">keluar</span>
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-1 text-[9px] font-mono tabular-nums">
-            <span
-              className="px-1 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200"
-              title="Jumlah mobil menyalip / pindah lajur (MOBIL)"
-            >
-              Salip:{stats.carOvertakeCount ?? 0}
-            </span>
-            <span
-              className="px-1 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200"
-              title="Manuver menyalip mengambil jalur lawan (jalan tanpa median)"
-            >
-              Lawan:{stats.oncomingOvertakeCount ?? 0}
-            </span>
-            <span
-              className="px-1 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200"
-              title="Konflik prioritas & manuver mengalah (Yield) di simpang"
-            >
-              Yield:{stats.yieldConflictCount ?? 0}
-            </span>
-            <span
-              className="px-1 py-0.5 rounded bg-yellow-50 text-yellow-800 border border-yellow-300"
-              title="Kendaraan menahan diri di luar kotak Yellow Box Junction"
-            >
-              YBox:{stats.yellowBoxHoldCount ?? 0}
-            </span>
-            <span
-              className="px-1 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200"
-              title="Manuver melewati marka tengah / bahu jalan"
-            >
-              Marka:{stats.markingCrossCount ?? 0}
-            </span>
-            {(stats.reverseRecoveryCount ?? 0) > 0 && (
-              <span
-                className="px-1 py-0.5 rounded bg-orange-50 text-orange-800 border border-orange-200"
-                title="Manuver mundur pemecah kebuntuan"
+    <div className="relative z-20 shrink-0 bg-white border-t border-stone-200">
+      {/* On-demand Period History Popover */}
+      {historyOpen && (
+        <div
+          role="dialog"
+          aria-label="Riwayat fase dan siklus"
+          className="absolute bottom-full right-3 mb-2 w-[420px] max-w-[calc(100vw-24px)] max-h-[300px] bg-white border border-stone-200 rounded-lg shadow-xl flex flex-col overflow-hidden"
+        >
+          <div className="px-3 py-2 border-b border-stone-200 flex items-center justify-between bg-stone-50">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setHistoryTab('phase')}
+                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors duration-100 ${
+                  historyTab === 'phase'
+                    ? 'bg-stone-900 text-white'
+                    : 'text-stone-600 hover:bg-stone-200/70'
+                }`}
               >
-                Mundur:{stats.reverseRecoveryCount}
-              </span>
+                Per Fase ({stats.phaseHistory.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistoryTab('cycle')}
+                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors duration-100 ${
+                  historyTab === 'cycle'
+                    ? 'bg-stone-900 text-white'
+                    : 'text-stone-600 hover:bg-stone-200/70'
+                }`}
+              >
+                Per Siklus ({stats.cycleHistory.length})
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(false)}
+              aria-label="Tutup riwayat"
+              className="p-0.5 rounded text-stone-500 hover:bg-stone-200 hover:text-stone-900 transition-colors duration-100"
+            >
+              <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+            </button>
+          </div>
+
+          <div className="overflow-y-auto flex-1">
+            {historyTab === 'phase' ? (
+              stats.phaseHistory.length === 0 ? (
+                <div className="py-8 text-center text-xs text-stone-500">
+                  Belum ada fase selesai. Riwayat muncul setelah lampu berganti.
+                </div>
+              ) : (
+                <table className="w-full text-[11px] font-mono tabular-nums">
+                  <thead className="sticky top-0 bg-stone-50 border-b border-stone-200 text-stone-500">
+                    <tr>
+                      <th className="py-1.5 px-2.5 text-left font-medium">Fase</th>
+                      <th className="py-1.5 px-2 text-right font-medium">Hijau</th>
+                      <th className="py-1.5 px-2 text-right font-medium">Keluar</th>
+                      <th className="py-1.5 px-2.5 text-right font-medium">Antre</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100">
+                    {stats.phaseHistory.slice(0, 20).map((ph) => (
+                      <tr key={ph.phaseIndex} className="text-stone-700">
+                        <td className="py-1.5 px-2.5 font-sans font-medium text-stone-900">
+                          #{ph.phaseIndex} {ph.phaseLabel || ARM_FULL[ph.arm] || ph.arm}
+                        </td>
+                        <td className="py-1.5 px-2 text-right">{ph.greenDuration.toFixed(0)}s</td>
+                        <td className="py-1.5 px-2 text-right font-semibold text-stone-900">
+                          {ph.exitedTotal}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-right text-stone-500">
+                          {ph.queueAtStart}&rarr;{ph.queueAtEnd}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )
+            ) : stats.cycleHistory.length === 0 ? (
+              <div className="py-8 text-center text-xs text-stone-500">
+                Belum ada siklus penuh selesai.
+              </div>
+            ) : (
+              <table className="w-full text-[11px] font-mono tabular-nums">
+                <thead className="sticky top-0 bg-stone-50 border-b border-stone-200 text-stone-500">
+                  <tr>
+                    <th className="py-1.5 px-2.5 text-left font-medium">Siklus</th>
+                    <th className="py-1.5 px-2 text-right font-medium">Durasi</th>
+                    <th className="py-1.5 px-2 text-right font-medium">Keluar</th>
+                    <th className="py-1.5 px-2.5 text-right font-medium">Avg Antre</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-stone-100">
+                  {stats.cycleHistory.slice(0, 20).map((cy) => (
+                    <tr key={cy.cycleNumber} className="text-stone-700">
+                      <td className="py-1.5 px-2.5 font-medium text-stone-900">#{cy.cycleNumber}</td>
+                      <td className="py-1.5 px-2 text-right">{cy.totalDuration.toFixed(0)}s</td>
+                      <td className="py-1.5 px-2 text-right font-semibold text-stone-900">
+                        {cy.exitedTotal}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right text-stone-500">
+                        {cy.avgQueue.toFixed(1)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             )}
           </div>
-          <MixBar
-            motor={stats.currentCycleExited.motor}
-            car={stats.currentCycleExited.car}
-            heavy={stats.currentCycleExited.heavy}
-          />
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-600">
-            <span>Motor <strong className="text-slate-900">{stats.currentCycleExited.motor}</strong></span>
-            <span>Mobil <strong className="text-slate-900">{stats.currentCycleExited.car}</strong></span>
-            <span>Berat <strong className="text-slate-900">{stats.currentCycleExited.heavy}</strong></span>
-          </div>
         </div>
+      )}
 
-        {/* Card 3: Active Queue (Dynamic 3-5 arms!) */}
-        <div className="bg-white border border-slate-200 rounded-lg p-2.5 flex flex-col justify-between">
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-              <img src={resolveAssetUrl('/assets/ui/icon-queue.svg')} alt="" className="w-3.5 h-3.5 opacity-75 shrink-0" />
-              Antrean Aktif
+      {/* Single-Row KPI Ticker */}
+      <div className="min-h-[42px] px-3 lg:px-4 py-1.5 flex items-center justify-between gap-3 overflow-x-auto">
+        <div className="flex items-center gap-4 text-[11.5px] font-mono tabular-nums whitespace-nowrap shrink-0">
+          {/* Active Phase Output */}
+          <div className="flex items-center gap-1.5">
+            <span className="font-sans text-[11px] font-medium text-stone-500">
+              Fase {activePhaseLabel}:
             </span>
-            <div className="flex items-center gap-1.5">
-              <span
-                className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border ${los.className}`}
-                title={
-                  hasExitedData
-                    ? `Level of Service (PKJI/HCM): ${los.grade} — ${los.label} (rata-rata tunggu ${stats.avgWaitTime.toFixed(1)}s)`
-                    : 'Level of Service (PKJI/HCM): Menunggu data kendaraan keluar'
-                }
-              >
-                {hasExitedData ? `LOS ${los.grade}` : 'LOS —'}
-              </span>
-              <span className="text-[10px] font-mono tabular-nums text-slate-500">
-                ALL: <strong className="text-slate-800">{stats.totalExitedAllTime}</strong>
-              </span>
-            </div>
+            <span className="font-bold text-stone-900">{stats.currentPhaseExited.total}</span>
+            <span className="hidden xl:inline text-[10px] text-stone-500">
+              (M {stats.currentPhaseExited.motor} C {stats.currentPhaseExited.car} B {stats.currentPhaseExited.heavy})
+            </span>
           </div>
-          <div className="mt-1 flex items-baseline justify-between gap-2">
-            <div className="flex items-baseline gap-2">
-              <span className="text-xl font-mono tabular-nums font-bold text-slate-900">
-                {stats.activeQueueCount}
-              </span>
-              <span className="text-[11px] text-slate-500">tertahan</span>
-              {stats.boxStuckCount > 0 && (
-                <span
-                  className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200"
-                  title="Kendaraan terjebak di tengah kotak simpang"
-                >
-                  {stats.boxStuckCount} terjebak
+
+          <span className="h-3.5 w-px bg-stone-200" />
+
+          {/* Cycle Output & Compact AI Counters */}
+          <div className="flex items-center gap-1.5">
+            <span className="font-sans text-[11px] font-medium text-stone-500">
+              Siklus #{signal.cycleNumber}:
+            </span>
+            <span className="font-bold text-stone-900">{stats.currentCycleExited.total}</span>
+            <span className="hidden 2xl:inline text-[10px] text-stone-500">
+              Salip {stats.carOvertakeCount ?? 0} · Yield {stats.yieldConflictCount ?? 0} · YBox {stats.yellowBoxHoldCount ?? 0}
+            </span>
+          </div>
+
+          <span className="h-3.5 w-px bg-stone-200" />
+
+          {/* Queue by Arm */}
+          <div className="flex items-center gap-2">
+            <span className="font-sans text-[11px] font-medium text-stone-500">Antre:</span>
+            <span className="font-bold text-stone-900">{stats.activeQueueCount}</span>
+            <div className="hidden md:flex items-center gap-1.5 text-[10.5px] text-stone-600">
+              {arms.map((armId) => (
+                <span key={armId}>
+                  {queueLabel(armId)}:
+                  <strong className="text-stone-900 ml-0.5">
+                    {stats.queueByArmId?.[armId] ?? stats.queueByArm[armId as ArmId] ?? 0}
+                  </strong>
                 </span>
-              )}
-            </div>
-            <div className="text-[10px] font-mono tabular-nums text-slate-500 text-right">
-              <span>Wait: <strong className="text-slate-800">{stats.avgWaitTime.toFixed(1)}s</strong></span>
-              <span className="mx-1 text-slate-300">|</span>
-              <span title={isDynamicTime ? 'Throughput 60 detik terakhir (rolling)' : 'Proyeksi throughput kumulatif'}>
-                <strong className="text-slate-800">{displayedThroughput}</strong>/jam
-              </span>
+              ))}
             </div>
           </div>
-          <div
-            className="mt-2 grid gap-1 text-[11px] font-mono tabular-nums"
-            style={{ gridTemplateColumns: `repeat(${Math.min(5, Math.max(3, armEntries.length))}, minmax(0, 1fr))` }}
-          >
-            {armEntries.map((entry) => (
-              <div
-                key={entry.id}
-                title={entry.full}
-                className="px-1 py-0.5 rounded bg-slate-50 border border-slate-200 text-center truncate"
-              >
-                <span className="text-slate-400">{entry.short}:</span>{' '}
-                <strong className="text-slate-800">{entry.count}</strong>
-              </div>
-            ))}
-          </div>
-        </div>
 
-        {/* Card 4: Recent History */}
-        <div className="bg-white border border-slate-200 rounded-lg p-2.5 flex flex-col justify-start gap-2">
-          <div className="flex items-center justify-between mb-1">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Riwayat Periode
+          <span className="h-3.5 w-px bg-stone-200" />
+
+          {/* Wait & Throughput */}
+          <div className="flex items-center gap-2">
+            <span className="font-sans text-[11px] font-medium text-stone-500">Tunggu:</span>
+            <span className="font-bold text-stone-900">{stats.avgWaitTime.toFixed(1)}s</span>
+            <span className="hidden sm:inline text-stone-400">·</span>
+            <span className="hidden sm:inline text-stone-600">
+              <strong className="text-stone-900">{Math.round(stats.throughputPerHour)}</strong>/jam
             </span>
-            <span className="text-[9px] font-mono text-slate-400">FASE / SIKLUS</span>
           </div>
-          {stats.cycleHistory.length === 0 && stats.phaseHistory.length === 0 ? (
-            <div className="text-[11px] text-slate-400 py-2">
-              Menunggu 1 fase lampu selesai...
-            </div>
-          ) : (
-            <div className="space-y-1 max-h-[120px] overflow-y-auto pr-1">
-              {stats.cycleHistory.slice(0, 2).map((c) => (
-                <div
-                  key={`c-${c.cycleNumber}`}
-                  className="flex items-center justify-between text-[11px] font-mono tabular-nums bg-slate-900 text-white px-2 py-0.5 rounded"
-                >
-                  <span>Siklus #{c.cycleNumber} ({c.totalDuration}s)</span>
-                  <span className="font-semibold">{c.exitedTotal} keluar</span>
-                </div>
-              ))}
-              {stats.phaseHistory.slice(0, 4).map((p) => (
-                <div
-                  key={`p-${p.phaseIndex}`}
-                  className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-700 bg-slate-50 border border-slate-200 px-2 py-0.5 rounded gap-2"
-                >
-                  <span className="truncate">
-                    #{p.cycleNumber} {p.phaseLabel || ARM_FULL[p.arm]} ({p.greenDuration}s)
-                  </span>
-                  <span className="font-semibold shrink-0">
-                    {p.exitedTotal}{' '}
-                    <span className="text-slate-400 font-normal">
-                      ({p.exitedMotor}M/{p.exitedCar}Mbl/{p.exitedHeavy}B)
-                    </span>
-                  </span>
-                </div>
-              ))}
-            </div>
+
+          {/* Single Semantic LOS Badge */}
+          <span
+            className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${LOS_STYLE[hasExitedData ? losEval.grade : '-']}`}
+            title={hasExitedData ? `Level of Service: ${losEval.grade} (${losEval.fullText})` : 'Menunggu data keluar'}
+          >
+            {hasExitedData ? `LOS ${losEval.grade}` : 'LOS -'}
+          </span>
+
+          {(stats.incidentCount ?? 0) > 0 && (
+            <span className="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 text-[10px] font-bold text-rose-800">
+              INS {stats.incidentCount}
+            </span>
           )}
         </div>
-      </section>
+
+        {/* Right: History Toggle */}
+        <button
+          type="button"
+          aria-expanded={historyOpen}
+          onClick={() => setHistoryOpen((o) => !o)}
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-stone-200 bg-stone-50 hover:bg-stone-100 text-[11px] font-medium text-stone-700 whitespace-nowrap shrink-0 transition-colors duration-100"
+        >
+          <span>Riwayat</span>
+          {historyOpen ? (
+            <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.75} />
+          ) : (
+            <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.75} />
+          )}
+        </button>
+      </div>
     </div>
   );
 };
