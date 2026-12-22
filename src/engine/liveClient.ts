@@ -1,21 +1,6 @@
-import type { SimEvent } from './simEvents';
-import type { ManualInputState, SignalControlMode, SimConfig, SimSnapshot } from './types';
+import type { ManualInputState, SignalControlMode, SimConfig, Vehicle } from './types';
 
 export type LiveConnectionState = 'live' | 'reconnecting' | 'local';
-
-export interface LiveBroadcastPayload {
-  type: 'state';
-  seq: number;
-  serverTimeMs: number;
-  startedAtMs: number;
-  uptimeSec: number;
-  viewers: number;
-  running: boolean;
-  speed: number;
-  seed: number;
-  snapshot: SimSnapshot;
-  events: SimEvent[];
-}
 
 export type LiveAction =
   | { type: 'setRunning'; running: boolean }
@@ -50,5 +35,16 @@ export async function sendLiveAction(action: LiveAction): Promise<boolean> {
     return resp.ok;
   } catch {
     return false;
+  }
+}
+
+export async function fetchLiveVehicleDetail(id: number): Promise<Vehicle | null> {
+  try {
+    const resp = await fetch(resolveLiveApiUrl(`/vehicle?id=${encodeURIComponent(String(id))}`));
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return data?.ok && data?.vehicle ? (data.vehicle as Vehicle) : null;
+  } catch {
+    return null;
   }
 }

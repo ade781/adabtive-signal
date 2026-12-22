@@ -2,17 +2,20 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { TrafficSimulation, DEFAULT_CONFIG } from '../../src/engine/simulation';
+import { encodeColdPacket, encodeHotPacket } from '../../src/engine/liveCodec';
 import type { SimEvent } from '../../src/engine/simEvents';
-import type { FrictionHeatmapSnapshot, SimConfig, SimSnapshot } from '../../src/engine/types';
+import type { SimConfig } from '../../src/engine/types';
 
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 4006);
 const STATE_FILE = process.env.STATE_FILE || '/var/lib/adaptive-signal-live/state.json';
 const DEPLOY_SHA_FILE = process.env.DEPLOY_SHA_FILE || '/var/lib/adaptive-signal-autopull/deployed_sha';
-const STEP_MS = 50; // 20 Hz outer step (internal 60 Hz substeps inside TrafficSimulation)
-const BROADCAST_MS = 100; // 10 Hz SSE broadcast to viewers
+
+const SERVER_FIXED_HZ = 30; // ~50% less CPU than 60 Hz while preserving smooth kinematics
+const STEP_MS = 50; // 20 Hz outer physics tick
+const BROADCAST_MS = 200; // 5 Hz compact hot SSE broadcast (client interpolates smoothly at 60 FPS)
+const COLD_INTERVAL_MS = 3000; // History, driver stats, and heatmap refreshed every 3s
 const CHECKPOINT_MS = 15000;
-const HEATMAP_INTERVAL_MS = 2000;
 const MAX_ACTION_BYTES = 128 * 1024;
 
 fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
@@ -31,7 +34,10 @@ function loadPersistedState(): PersistedState | null {
     const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
     if (!raw || typeof raw !== 'object') return null;
     return {
-      startedAtMs: typeof raw.startedAtMs === 'number' && Number.isFinite(raw.startedAtMs) ? raw.startedAtMs : Date.now(),
+      startedAtMs:
+        typeof raw.startedAtMs === 'number' && Number.isFinite(raw.startedAtMs)
+          ? raw.startedAtMs
+          : Date.now(),
       seed: typeof raw.seed === 'number' && Number.isFinite(raw.seed) ? raw.seed >>> 0 : 1337,
       running: typeof raw.running === 'boolean' ? raw.running : true,
       speed: raw.speed === 1 || raw.speed === 2 || raw.speed === 5 ? raw.speed : 1,
@@ -59,19 +65,22 @@ const initialConfig: Partial<SimConfig> = {
   ...DEFAULT_CONFIG,
   ...(persisted?.config ?? {}),
   pedestriansEnabled: false,
+  fixedTimestepHz: SERVER_FIXED_HZ,
 };
 
 const sim = new TrafficSimulation(initialConfig);
 sim.setSeed(persisted?.seed ?? 1337);
-// Pre-warm slightly on fresh boot so first visitor immediately sees moving traffic
 if (!persisted) {
-  for (let i = 0; i < 80; i++) sim.step(0.05);
+  for (let i = 0; i < 60; i++) sim.step(0.05);
 }
 
 let seq = 0;
-let lastHeatmapMs = 0;
-let cachedHeatmap: FrictionHeatmapSnapshot | undefined;
-let latestPayloadJson = '';
+let lastHotBytes = 0;
+let lastColdBytes = 0;
+let lastStepWallMs = Date.now();
+let lastColdSentMs = 0;
+let lastVehCount = 0;
+let lastSimTime = 0;
 const pendingEvents: SimEvent[] = [];
 const drainBuf: SimEvent[] = [];
 const clients = new Set<http.ServerResponse>();
@@ -84,7 +93,7 @@ function saveCheckpoint(): void {
       seed: sim.getSeed(),
       running,
       speed,
-      config: { ...snap.config, pedestriansEnabled: false },
+      config: { ...snap.config, pedestriansEnabled: false, fixedTimestepHz: SERVER_FIXED_HZ },
     };
     const tmp = `${STATE_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
@@ -94,44 +103,9 @@ function saveCheckpoint(): void {
   }
 }
 
-function buildCompactSnapshot(): SimSnapshot {
-  const snap = sim.getSnapshot();
-  const now = Date.now();
-  if (!cachedHeatmap || now - lastHeatmapMs >= HEATMAP_INTERVAL_MS) {
-    cachedHeatmap = snap.frictionGrid;
-    lastHeatmapMs = now;
-  }
-  return {
-    ...snap,
-    pedestrians: [],
-    frictionGrid: cachedHeatmap,
-  };
-}
-
-function buildPayloadJson(includeEvents: boolean): string {
-  seq += 1;
-  const now = Date.now();
-  const events = includeEvents && pendingEvents.length > 0 ? pendingEvents.splice(0, pendingEvents.length) : [];
-  const payload = {
-    type: 'state' as const,
-    seq,
-    serverTimeMs: now,
-    startedAtMs,
-    uptimeSec: Math.max(0, Math.floor((now - startedAtMs) / 1000)),
-    viewers: clients.size,
-    running,
-    speed,
-    seed: sim.getSeed(),
-    snapshot: buildCompactSnapshot(),
-    events,
-  };
-  return JSON.stringify(payload);
-}
-
-function broadcastNow(): void {
-  latestPayloadJson = buildPayloadJson(true);
+function sendFrameToAll(jsonStr: string): void {
   if (clients.size === 0) return;
-  const frame = `data: ${latestPayloadJson}\n\n`;
+  const frame = `data: ${jsonStr}\n\n`;
   for (const res of clients) {
     try {
       res.write(frame);
@@ -141,11 +115,54 @@ function broadcastNow(): void {
   }
 }
 
-// Authoritative simulation tick loop (20 Hz outer step -> 60 Hz internal substeps)
+function broadcastHot(forceBuild = false): string {
+  const snap = sim.getSnapshot();
+  lastVehCount = snap.vehicles.length;
+  lastSimTime = snap.stats.simTime;
+  if (clients.size === 0 && !forceBuild) {
+    pendingEvents.length = 0;
+    return '';
+  }
+  seq += 1;
+  const now = Date.now();
+  const events = pendingEvents.length > 0 ? pendingEvents.splice(0, pendingEvents.length) : [];
+  const pkt = encodeHotPacket({
+    seq,
+    serverTimeMs: now,
+    startedAtMs,
+    uptimeSec: Math.max(0, Math.floor((now - startedAtMs) / 1000)),
+    viewers: clients.size,
+    running,
+    speed,
+    seed: sim.getSeed(),
+    snapshot: snap,
+    events,
+  });
+  const jsonStr = JSON.stringify(pkt);
+  lastHotBytes = Buffer.byteLength(jsonStr);
+  sendFrameToAll(jsonStr);
+  return jsonStr;
+}
+
+function broadcastCold(includeConfig: boolean): void {
+  if (clients.size === 0) return;
+  const snap = sim.getSnapshot();
+  const pkt = encodeColdPacket(snap, includeConfig);
+  const jsonStr = JSON.stringify(pkt);
+  lastColdBytes = Buffer.byteLength(jsonStr);
+  lastColdSentMs = Date.now();
+  sendFrameToAll(jsonStr);
+}
+
+// Adaptive wall-clock catch-up loop keeping simTime glued to 1.0x real-time
 const simTimer = setInterval(() => {
+  const now = Date.now();
+  const elapsedSec = Math.min(0.1, Math.max(0.005, (now - lastStepWallMs) / 1000));
+  lastStepWallMs = now;
   if (!running) return;
-  const simDt = (STEP_MS / 1000) * speed;
-  const subCalls = Math.max(1, Math.ceil(simDt / 0.05));
+
+  const simDt = elapsedSec * speed;
+  const subCalls = Math.min(4, Math.max(1, Math.ceil(simDt / 0.05)));
   const eachDt = simDt / subCalls;
   for (let i = 0; i < subCalls; i++) {
     sim.step(eachDt);
@@ -154,15 +171,24 @@ const simTimer = setInterval(() => {
       pendingEvents.push(evs[j]);
     }
   }
-  if (pendingEvents.length > 128) {
-    pendingEvents.splice(0, pendingEvents.length - 128);
+  if (pendingEvents.length > 96) {
+    pendingEvents.splice(0, pendingEvents.length - 96);
   }
 }, STEP_MS);
 
-// Broadcast loop (10 Hz)
-const broadcastTimer = setInterval(broadcastNow, BROADCAST_MS);
+// 5 Hz compact hot broadcast (zero serialization overhead when 0 viewers!)
+const broadcastTimer = setInterval(() => {
+  if (clients.size === 0) {
+    pendingEvents.length = 0;
+    return;
+  }
+  broadcastHot(false);
+  if (Date.now() - lastColdSentMs >= COLD_INTERVAL_MS) {
+    broadcastCold(false);
+  }
+}, BROADCAST_MS);
 
-// Heartbeat comment every 15s + state checkpoint + auto-restart check on new autopull commit
+// Heartbeat, checkpoint, and clean auto-restart on new autopull deploy
 const maintTimer = setInterval(() => {
   saveCheckpoint();
   for (const res of clients) {
@@ -172,18 +198,17 @@ const maintTimer = setInterval(() => {
       clients.delete(res);
     }
   }
-  // Self-restart cleanly when autopull publishes a new commit SHA (systemd Restart=always brings up fresh code)
   try {
     if (lastKnownSha && fs.existsSync(DEPLOY_SHA_FILE)) {
       const nextSha = fs.readFileSync(DEPLOY_SHA_FILE, 'utf8').trim();
       if (nextSha && nextSha !== lastKnownSha) {
-        console.log(`[live] detected new deploy ${lastKnownSha} -> ${nextSha}, restarting cleanly...`);
+        console.log(`[live] detected new deploy ${lastKnownSha} -> ${nextSha}, restarting...`);
         saveCheckpoint();
         process.exit(0);
       }
     }
   } catch {
-    // ignore transient read error
+    // ignore transient read
   }
 }, CHECKPOINT_MS);
 
@@ -199,12 +224,15 @@ function sendJson(res: http.ServerResponse, code: number, data: unknown): void {
 
 function handleAction(action: Record<string, unknown>): { ok: boolean; error?: string } {
   const type = String(action.type || '');
+  let sendColdConfig = false;
   switch (type) {
     case 'toggleRun':
       running = !running;
+      lastStepWallMs = Date.now();
       break;
     case 'setRunning':
       running = Boolean(action.running);
+      lastStepWallMs = Date.now();
       break;
     case 'setSpeed': {
       const s = Number(action.speed);
@@ -216,14 +244,20 @@ function handleAction(action: Record<string, unknown>): { ok: boolean; error?: s
       sim.setPlayerVehicle(null);
       sim.reset();
       startedAtMs = Date.now();
-      cachedHeatmap = undefined;
+      lastStepWallMs = Date.now();
       pendingEvents.length = 0;
       saveCheckpoint();
+      sendColdConfig = true;
       break;
     case 'updateConfig':
       if (action.patch && typeof action.patch === 'object') {
-        sim.updateConfig({ ...(action.patch as Partial<SimConfig>), pedestriansEnabled: false });
+        sim.updateConfig({
+          ...(action.patch as Partial<SimConfig>),
+          pedestriansEnabled: false,
+          fixedTimestepHz: SERVER_FIXED_HZ,
+        });
         saveCheckpoint();
+        sendColdConfig = true;
       }
       break;
     case 'setSignalMode':
@@ -259,7 +293,9 @@ function handleAction(action: Record<string, unknown>): { ok: boolean; error?: s
     case 'setActiveChallenge':
       sim.setActiveChallenge(typeof action.challengeId === 'string' ? action.challengeId : null);
       startedAtMs = Date.now();
+      lastStepWallMs = Date.now();
       saveCheckpoint();
+      sendColdConfig = true;
       break;
     case 'setPlayerVehicle':
       sim.setPlayerVehicle(typeof action.id === 'number' ? action.id : null);
@@ -267,44 +303,85 @@ function handleAction(action: Record<string, unknown>): { ok: boolean; error?: s
     case 'setPlayerInput':
       sim.setPlayerInput(
         action.input && typeof action.input === 'object'
-          ? (action.input as { throttle: number; brake: number; steer: number; handbrake?: boolean; horn?: boolean })
+          ? (action.input as {
+              throttle: number;
+              brake: number;
+              steer: number;
+              handbrake?: boolean;
+              horn?: boolean;
+            })
           : null
       );
       break;
     default:
       return { ok: false, error: `Unknown action: ${type}` };
   }
-  broadcastNow();
+  if (sendColdConfig) broadcastCold(true);
+  broadcastHot(false);
   return { ok: true };
 }
 
-latestPayloadJson = buildPayloadJson(false);
-
 const server = http.createServer((req, res) => {
-  const urlPath = (req.url || '/').split('?')[0];
+  const parsedUrl = new URL(req.url || '/', `http://${HOST}:${PORT}`);
+  const urlPath = parsedUrl.pathname;
 
   if (req.method === 'GET' && urlPath === '/api/live/health') {
     const now = Date.now();
+    const uptimeSec = Math.max(0, Math.floor((now - startedAtMs) / 1000));
+    const snap = sim.getSnapshot();
+    const simTime = Math.round(snap.stats.simTime * 10) / 10;
+    const sampleHot = JSON.stringify(
+      encodeHotPacket({
+        seq,
+        serverTimeMs: now,
+        startedAtMs,
+        uptimeSec,
+        viewers: clients.size,
+        running,
+        speed,
+        seed: sim.getSeed(),
+        snapshot: snap,
+        events: [],
+      })
+    );
+    const hotBytes = Buffer.byteLength(sampleHot);
+    lastHotBytes = hotBytes;
     return sendJson(res, 200, {
       ok: true,
       running,
       speed,
+      fixedHz: SERVER_FIXED_HZ,
+      broadcastHz: Math.round(1000 / BROADCAST_MS),
       viewers: clients.size,
+      vehicles: snap.vehicles.length,
       startedAtMs,
-      uptimeSec: Math.max(0, Math.floor((now - startedAtMs) / 1000)),
-      simTime: Math.round(sim.getSnapshot().stats.simTime * 10) / 10,
+      uptimeSec,
+      simTime,
+      simRatio: uptimeSec > 0 ? Math.round((simTime / uptimeSec) * 100) / 100 : 1,
+      hotBytes,
+      coldBytes: lastColdBytes,
+      estKbpsPerViewer: Math.round((hotBytes * (1000 / BROADCAST_MS)) / 1024),
       seq,
     });
   }
 
+  if (req.method === 'GET' && urlPath === '/api/live/vehicle') {
+    const idParam = Number(parsedUrl.searchParams.get('id'));
+    if (!Number.isFinite(idParam)) {
+      return sendJson(res, 400, { ok: false, error: 'Invalid vehicle id' });
+    }
+    const found = sim.getSnapshot().vehicles.find((v) => v.id === idParam) ?? null;
+    return sendJson(res, 200, { ok: true, vehicle: found });
+  }
+
   if (req.method === 'GET' && urlPath === '/api/live/state') {
-    if (!latestPayloadJson) latestPayloadJson = buildPayloadJson(false);
+    const jsonStr = broadcastHot(true);
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
-      'Content-Length': Buffer.byteLength(latestPayloadJson),
+      'Content-Length': Buffer.byteLength(jsonStr),
       'Cache-Control': 'no-store',
     });
-    res.end(latestPayloadJson);
+    res.end(jsonStr);
     return;
   }
 
@@ -316,8 +393,28 @@ const server = http.createServer((req, res) => {
       'X-Accel-Buffering': 'no',
     });
     clients.add(res);
-    // Send immediate current frame on connect so page refreshes sync instantaneously
-    res.write(`data: ${buildPayloadJson(false)}\n\n`);
+    // Immediate cold packet (config + microHazards + history) + hot frame on connect
+    const snap = sim.getSnapshot();
+    const coldJson = JSON.stringify(encodeColdPacket(snap, true));
+    lastColdBytes = Buffer.byteLength(coldJson);
+    const hotJson = JSON.stringify(
+      encodeHotPacket({
+        seq: ++seq,
+        serverTimeMs: Date.now(),
+        startedAtMs,
+        uptimeSec: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
+        viewers: clients.size,
+        running,
+        speed,
+        seed: sim.getSeed(),
+        snapshot: snap,
+        events: [],
+      })
+    );
+    lastHotBytes = Buffer.byteLength(hotJson);
+    res.write(`data: ${coldJson}\n\n`);
+    res.write(`data: ${hotJson}\n\n`);
+
     req.on('close', () => {
       clients.delete(res);
     });
@@ -366,5 +463,7 @@ process.on('SIGTERM', () => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`[adaptive-signal-live] listening on http://${HOST}:${PORT}, state=${STATE_FILE}, startedAt=${new Date(startedAtMs).toISOString()}`);
+  console.log(
+    `[adaptive-signal-live] v2 compact listening on http://${HOST}:${PORT} (hz=${SERVER_FIXED_HZ}, bcast=${Math.round(1000 / BROADCAST_MS)}Hz, veh=${lastVehCount}, simTime=${lastSimTime})`
+  );
 });

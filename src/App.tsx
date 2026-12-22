@@ -15,11 +15,19 @@ import { MAP_OVERLAY_PRESETS } from './engine/driverIntelligence';
 import { FlightRecorder } from './engine/flightRecorder';
 import { SCENARIO_CHALLENGES } from './engine/gameplayMetrics';
 import {
-  LiveBroadcastPayload,
+  fetchLiveVehicleDetail,
   LiveConnectionState,
   resolveLiveApiUrl,
   sendLiveAction,
 } from './engine/liveClient';
+import {
+  applyColdPacket,
+  applyHotPacket,
+  createLiveDecoderState,
+  LiveColdPacket,
+  LiveDecoderState,
+  LiveHotPacket,
+} from './engine/liveCodec';
 import { MAP_CONTEXTS } from './engine/mapContextAI';
 import { cloneTopology, GIWANGAN_TOPOLOGY } from './engine/samplingBlueprints';
 import { SimEvent } from './engine/simEvents';
@@ -131,6 +139,11 @@ function AppContent() {
   const lastLiveFrameMsRef = useRef<number>(0);
   const lastRemoteConfigJsonRef = useRef<string>('');
   const lastResetUptimeRef = useRef<number>(0);
+  const lastLiveUiSyncMsRef = useRef<number>(0);
+  const liveDecoderRef = useRef<LiveDecoderState | null>(null);
+  if (liveDecoderRef.current === null) {
+    liveDecoderRef.current = createLiveDecoderState(snapshotRef.current.config);
+  }
   const flightRecorderRef = useRef<FlightRecorder | null>(null);
   if (flightRecorderRef.current === null) {
     flightRecorderRef.current = new FlightRecorder();
@@ -158,7 +171,28 @@ function AppContent() {
     playerVehicleIdRef.current = playerVehicleId;
   }, [playerVehicleId]);
 
-  // Connect to authoritative VPS Live SSE stream when available; graceful local fallback offline/dev
+  // Fetch full rich telemetry for the currently inspected vehicle in LIVE mode (1x/s while open)
+  useEffect(() => {
+    if (liveMode !== 'live' || selectedVehicleId === null) {
+      if (liveDecoderRef.current) liveDecoderRef.current.inspectedDetail = null;
+      return;
+    }
+    let cancelled = false;
+    const pull = async () => {
+      const detail = await fetchLiveVehicleDetail(selectedVehicleId);
+      if (!cancelled && liveDecoderRef.current) {
+        liveDecoderRef.current.inspectedDetail = detail;
+      }
+    };
+    void pull();
+    const timer = window.setInterval(() => void pull(), 800);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [liveMode, selectedVehicleId]);
+
+  // Connect to authoritative VPS Live compact SSE stream (hot 5Hz -> canvas 60fps ref, React UI 1Hz)
   useEffect(() => {
     if (typeof EventSource === 'undefined') return;
     let closed = false;
@@ -173,62 +207,68 @@ function AppContent() {
 
     es.onmessage = (ev) => {
       if (closed) return;
+      const dec = liveDecoderRef.current;
+      if (!dec) return;
       try {
-        const msg = JSON.parse(ev.data) as LiveBroadcastPayload;
-        if (!msg || msg.type !== 'state' || !msg.snapshot) return;
+        const msg = JSON.parse(ev.data) as LiveHotPacket | LiveColdPacket;
+        if (!msg) return;
         receivedAny = true;
         if (liveModeRef.current !== 'live') {
           liveModeRef.current = 'live';
           setLiveMode('live');
         }
+
+        if (msg.type === 'cold') {
+          applyColdPacket(dec, msg);
+          if (msg.cfg) {
+            const cfgJson = JSON.stringify(msg.cfg);
+            if (cfgJson !== lastRemoteConfigJsonRef.current) {
+              lastRemoteConfigJsonRef.current = cfgJson;
+              sim.updateConfig(msg.cfg);
+              setInspectorConfig(msg.cfg);
+            }
+          }
+          // Force immediate UI refresh on cold update (history/config/heatmap)
+          snapshotRef.current = {
+            ...snapshotRef.current,
+            config: dec.config,
+            microHazards: dec.microHazards,
+            frictionGrid: dec.frictionGrid,
+            stats: {
+              ...snapshotRef.current.stats,
+              phaseHistory: dec.phaseHistory,
+              cycleHistory: dec.cycleHistory,
+              driverStats: dec.driverStats,
+            },
+          };
+          setUiSnapshot(snapshotRef.current);
+          return;
+        }
+
+        if (msg.type !== 'hot') return;
+
+        // Decode compact tuple packet directly into snapshotRef (zero React render storm!)
+        const nextSnap = applyHotPacket(dec, msg);
         lastLiveFrameMsRef.current = performance.now();
-        setLiveViewers(msg.viewers ?? 1);
-        setLiveUptimeSec(msg.uptimeSec ?? 0);
-        setLiveStartedAtMs(msg.startedAtMs ?? null);
-        setLiveSeed(msg.seed ?? 1337);
-        setRunning(Boolean(msg.running));
-        if (msg.speed === 1 || msg.speed === 2 || msg.speed === 5) {
-          setSpeed(msg.speed);
-        }
+        snapshotRef.current = nextSnap;
 
-        // Sync local compiled topology when server config changes
-        const cfgJson = JSON.stringify(msg.snapshot.config);
-        if (cfgJson !== lastRemoteConfigJsonRef.current) {
-          lastRemoteConfigJsonRef.current = cfgJson;
-          sim.updateConfig(msg.snapshot.config);
-          setInspectorConfig(msg.snapshot.config);
-        }
-
-        // Reset FlightRecorder when server simulation was reset (uptime dropped)
+        // Reset FlightRecorder if server was reset (uptime jumped backwards)
         if (msg.uptimeSec + 2 < lastResetUptimeRef.current) {
           flightRecorderRef.current?.reset();
         }
         lastResetUptimeRef.current = msg.uptimeSec;
 
-        snapshotRef.current = msg.snapshot;
-        setUiSnapshot(msg.snapshot);
-
-        // Sync player control state if vehicle exited
-        const nextPlayerId = msg.snapshot.stats.playerVehicleId ?? null;
-        if (playerVehicleIdRef.current !== nextPlayerId) {
-          playerVehicleIdRef.current = nextPlayerId;
-          setPlayerVehicleId(nextPlayerId);
-          if (nextPlayerId === null) {
-            keysRef.current.clear();
-          }
-        }
-
-        // Ingest server events into FlightRecorder, VFX & Web Audio
-        const events = Array.isArray(msg.events) ? msg.events : [];
+        // Feed FlightRecorder, VFX & Web Audio outside React render cycle
+        const events = Array.isArray(msg.evs) ? msg.evs : [];
         if (events.length > 0) {
-          flightRecorderRef.current?.recordEvents(events, msg.snapshot.stats.simTime);
-          vfxRef.current?.ingestEvents(events, msg.snapshot.config.cameraShakeEnabled !== false);
+          flightRecorderRef.current?.recordEvents(events, nextSnap.stats.simTime);
+          vfxRef.current?.ingestEvents(events, nextSnap.config.cameraShakeEnabled !== false);
           if (!soundEngine.isMuted()) {
             let lx = 0;
             let ly = 0;
             const fid = followVehicleIdRef.current;
             if (fid !== null) {
-              const fv = msg.snapshot.vehicles.find((v) => v.id === fid);
+              const fv = nextSnap.vehicles.find((v) => v.id === fid);
               if (fv) {
                 lx = fv.x;
                 ly = fv.y;
@@ -237,10 +277,38 @@ function AppContent() {
             soundEngine.consumeEvents(events, lx, ly);
           }
         }
-        flightRecorderRef.current?.recordFrame(msg.snapshot);
+        flightRecorderRef.current?.recordFrame(nextSnap);
         if (!soundEngine.isMuted()) {
-          const density = Math.min(1, msg.snapshot.vehicles.length / 40);
-          soundEngine.updateAmbientCity(density, msg.snapshot.stats.environment?.rainIntensity ?? 0);
+          const density = Math.min(1, nextSnap.vehicles.length / 40);
+          soundEngine.updateAmbientCity(density, nextSnap.stats.environment?.rainIntensity ?? 0);
+        }
+
+        // Keep Pause/Play and Speed buttons responsive immediately (bail-out if unchanged)
+        const nextRunning = Boolean(msg.running);
+        setRunning((prev) => (prev === nextRunning ? prev : nextRunning));
+        if (msg.speed === 1 || msg.speed === 2 || msg.speed === 5) {
+          const nextSpeed = msg.speed;
+          setSpeed((prev) => (prev === nextSpeed ? prev : nextSpeed));
+        }
+
+        // Throttle React UI state sync strictly to ~1 Hz (canvas still animates smoothly at 60 FPS!)
+        const nowMs = performance.now();
+        if (nowMs - lastLiveUiSyncMsRef.current >= 900) {
+          lastLiveUiSyncMsRef.current = nowMs;
+          setUiSnapshot(nextSnap);
+          setLiveViewers(msg.viewers ?? 1);
+          setLiveUptimeSec(msg.uptimeSec ?? 0);
+          setLiveStartedAtMs(msg.startedAtMs ?? null);
+          setLiveSeed(msg.seed ?? 1337);
+          const nextPlayerId = nextSnap.stats.playerVehicleId ?? null;
+          if (playerVehicleIdRef.current !== nextPlayerId) {
+            playerVehicleIdRef.current = nextPlayerId;
+            setPlayerVehicleId(nextPlayerId);
+            if (nextPlayerId === null) keysRef.current.clear();
+          }
+          if (!nextRunning) {
+            setDrawTick((t) => t + 1);
+          }
         }
       } catch {
         // Ignore malformed SSE frame
@@ -253,7 +321,6 @@ function AppContent() {
         liveModeRef.current = 'reconnecting';
         setLiveMode('reconnecting');
       } else {
-        // No live server available (e.g. standalone npm run dev) -> stay in local mode
         liveModeRef.current = 'local';
         setLiveMode('local');
         es.close();
@@ -269,11 +336,11 @@ function AppContent() {
   useEffect(() => {
     if (activeView !== 'simulator') return;
     if (liveMode === 'live') {
-      // Smooth 60fps interpolation between incoming 10 Hz live SSE frames
+      // Smooth 60fps interpolation across the 200ms (5 Hz) server broadcast interval
       let rafId = 0;
       const interpLoop = (now: number) => {
         const elapsed = now - lastLiveFrameMsRef.current;
-        physicsAlphaRef.current = Math.max(0, Math.min(1, elapsed / 100));
+        physicsAlphaRef.current = Math.max(0, Math.min(1, elapsed / 200));
         rafId = requestAnimationFrame(interpLoop);
       };
       rafId = requestAnimationFrame(interpLoop);
