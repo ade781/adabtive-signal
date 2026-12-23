@@ -60,6 +60,7 @@ export class IncidentSystem {
   private activeIncidentIds: Set<number> = new Set();
   private pairCooldownExpiry: Map<number, number> = new Map();
   private pairCollisionCooldown: Map<number, number> = new Map();
+  private vehiclePostReleaseExpiry: Map<number, number> = new Map();
   private minTtcByVehicle: Map<number, number> = new Map();
 
   private nextId = 1;
@@ -102,6 +103,7 @@ export class IncidentSystem {
     this.activeIncidentIds.clear();
     this.pairCooldownExpiry.clear();
     this.pairCollisionCooldown.clear();
+    this.vehiclePostReleaseExpiry.clear();
     this.minTtcByVehicle.clear();
     this.snapshotBuf.length = 0;
     this.nextId = 1;
@@ -118,6 +120,7 @@ export class IncidentSystem {
     this.activeIncidentIds.clear();
     this.pairCooldownExpiry.clear();
     this.pairCollisionCooldown.clear();
+    this.vehiclePostReleaseExpiry.clear();
   }
 
   private createBreakdownIncident(v: SimVehicle): IncidentEvent {
@@ -329,6 +332,7 @@ export class IncidentSystem {
         v.impactTimer = 0;
         v.impactSpin = 0;
         v.angularVel = 0;
+        this.vehiclePostReleaseExpiry.set(v.id, this.clockSec + 5.0);
         if (onIncidentReleased) onIncidentReleased(v);
       }
     }
@@ -343,6 +347,9 @@ export class IncidentSystem {
       }
       for (const [key, exp] of this.pairCollisionCooldown) {
         if (exp <= this.clockSec) this.pairCollisionCooldown.delete(key);
+      }
+      for (const [vid, exp] of this.vehiclePostReleaseExpiry) {
+        if (exp <= this.clockSec) this.vehiclePostReleaseExpiry.delete(vid);
       }
     }
 
@@ -432,7 +439,16 @@ export class IncidentSystem {
         // Genuine high-speed 2D OBB/SAT collision check (vehicle-vehicle and trailer overlaps)
         const collPairKey = a.id * 1048576 + b.id;
         const collExp = this.pairCollisionCooldown.get(collPairKey);
-        if (this.incidents.length < MAX_ACTIVE_INCIDENTS && (collExp === undefined || collExp <= this.clockSec)) {
+        const relImmA = this.vehiclePostReleaseExpiry.get(a.id) ?? 0;
+        const relImmB = this.vehiclePostReleaseExpiry.get(b.id) ?? 0;
+        const hasMovingParticipant = Math.max(a.speed, b.speed) >= 1.5;
+        if (
+          this.incidents.length < MAX_ACTIVE_INCIDENTS &&
+          hasMovingParticipant &&
+          relImmA <= this.clockSec &&
+          relImmB <= this.clockSec &&
+          (collExp === undefined || collExp <= this.clockSec)
+        ) {
           const isGenuineConflict =
             headingDot < 0.65 ||
             Boolean(a.willRunRed) ||
@@ -528,7 +544,8 @@ export class IncidentSystem {
             };
             this.incidents.push(inc);
             this.activeIncidentIds.add(inc.id);
-            this.pairCollisionCooldown.set(collPairKey, this.clockSec + dur + 15.0);
+            // Long cooldown (10 min) so the same pair can never enter an infinite re-collision loop
+            this.pairCollisionCooldown.set(collPairKey, this.clockSec + dur + 600.0);
             this.incidentCount++;
 
             const rollA = rng ? rng() : this.nextFallbackRng();

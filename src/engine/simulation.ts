@@ -1526,8 +1526,29 @@ export class TrafficSimulation {
         this.rng,
         (released) => {
           const proj = projectPoseToPathProgress(released, released.path, released.distanceAlongPath);
-          released.distanceAlongPath = proj.distanceAlongPath;
-          released.lateralOffset = proj.lateralOffset;
+          const safeDist = Math.max(1.5, Math.min(released.totalPathLength - 1.0, proj.distanceAlongPath));
+          const pt = released.path.sample(safeDist);
+          released.distanceAlongPath = safeDist;
+          released.lateralOffset = 0;
+          released.targetLateralOffset = 0;
+          released.lateralVelocity = 0;
+          released.overtakeState = 'none';
+          released.overtakeTargetId = undefined;
+          released.laneChangeDir = null;
+          released.pendingLaneChangeDir = null;
+          released.turnSignalActive = null;
+          released.x = pt.x;
+          released.y = pt.y;
+          released.heading = pt.heading;
+          released.vx = 0;
+          released.vy = 0;
+          released.speed = 0;
+          released.impactSpin = 0;
+          released.impactTimer = 0;
+          released.angularVel = 0;
+          released.stuckTimer = 0;
+          released.boxWaitTime = 0;
+          released.reactionTimer = Math.max(released.reactionTimer ?? 0, 0.25);
         }
       );
       if (incRes.nearMissesThisTick > 0) {

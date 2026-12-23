@@ -1,4 +1,6 @@
 import { TrafficSimulation } from '../simulation';
+import { IncidentSystem } from '../incidentSystem';
+import { SpatialHashGrid } from '../spatialHash';
 import { SideFrictionSystem } from '../sideFrictionSystem';
 import { compileTopology, simConfigToTopology } from '../topologyBuilder';
 import { DEFAULT_CONFIG } from '../constants';
@@ -112,6 +114,73 @@ console.log('--- Running Gameplay & Indonesian Physics Suite ---');
   assert(snapEnd.vehicles.every((v) => Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.speed)), 'All poses must remain finite');
   assert(!(snapEnd.sideFrictionZones?.some((z) => z.kind === 'angkot-stop')), 'Live simulation must never spawn angkot-stop');
   console.log(`[PASS] 5. Micro-hazards (${snapInit.microHazards?.length} active), low-discipline creep & 30s sim stability (exited=${snapEnd.stats.totalExitedAllTime})`);
+}
+
+// 6. IncidentSystem anti-recollision loop guard (pair cooldown + post-release immunity)
+{
+  const incSys = new IncidentSystem();
+  const sh = new SpatialHashGrid(10);
+  const qBuf: any[] = [];
+  let collisions = 0;
+  let releasedCount = 0;
+  const makeVeh = (id: number, x: number, heading: number, vx: number): any => ({
+    id,
+    vClass: id === 1 ? 'heavy' : 'motor',
+    originArm: id === 1 ? 'east' : 'south',
+    destArm: id === 1 ? 'north' : 'east',
+    laneIndex: 0,
+    lateralOffset: 0,
+    targetLateralOffset: 0,
+    lateralVelocity: 0,
+    length: id === 1 ? 8.0 : 2.1,
+    width: id === 1 ? 2.4 : 0.85,
+    x,
+    y: 0,
+    heading,
+    speed: Math.abs(vx),
+    vx,
+    vy: 0,
+    distanceAlongPath: 40,
+    stopLineDist: 75,
+    exitLineDist: 93,
+    totalPathLength: 168,
+    hasExitedIntersection: false,
+    isEmergency: false,
+  });
+  const a = makeVeh(1, -2.0, 0, 5.0);
+  const b = makeVeh(2, 2.0, Math.PI, -5.0);
+  const vehs = [a, b];
+
+  for (let i = 0; i < 600; i++) {
+    // Re-position head-on after release to simulate the real #607 vs #652 trap
+    if (a.inIncidentId === undefined && b.inIncidentId === undefined && collisions > 0) {
+      a.x = 0;
+      b.x = 0.5;
+      a.vx = 4.5;
+      b.vx = -4.5;
+      a.speed = 4.5;
+      b.speed = 4.5;
+    }
+    sh.rebuild(vehs);
+    incSys.step(
+      0.1,
+      vehs,
+      sh,
+      0.7,
+      true,
+      qBuf,
+      () => {
+        collisions++;
+      },
+      undefined,
+      () => {
+        releasedCount++;
+      }
+    );
+  }
+  assert(collisions === 1, `Expected exactly 1 collision for same pair over 60s, got ${collisions}`);
+  assert(releasedCount === 2, `Expected both vehicles released, got ${releasedCount}`);
+  console.log('[PASS] 6. IncidentSystem anti-recollision loop guard (1 collision max + clean release)');
 }
 
 console.log('--- ALL GAMEPLAY & PHYSICS TESTS PASSED ---');
