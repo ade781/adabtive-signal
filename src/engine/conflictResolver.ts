@@ -520,26 +520,26 @@ export function shouldHoldForYellowBox(
  * would conflict with stalled cross-stream traffic on a conflict zone or trap the vehicle
  * behind saturated downstream traffic inside the box over a conflict zone.
  */
-export function shouldHoldForConflictCorridor(
+export function findConflictCorridorBlockerId(
   v: SimVehicle,
   vehicles: readonly SimVehicle[],
   topology: CompiledTopology,
   spatialHash: SpatialHashGrid,
   discipline: DisciplineParams,
   queryBuf: SimVehicle[]
-): boolean {
-  if (v.isSlipLane || v.isUTurn || !v.pathKey) return false;
+): number | undefined {
+  if (v.isSlipLane || v.isUTurn || !v.pathKey) return undefined;
 
   const frontBumper = v.distanceAlongPath + v.length * 0.5;
   const distToStop = v.stopLineDist - frontBumper;
-  if (distToStop < -0.1 || distToStop > 14.0) return false;
+  if (distToStop < -0.1 || distToStop > 14.0) return undefined;
 
   // Respect driver discipline so low-discipline chaotic scenarios still exhibit realistic push-ins
-  if (v.respectsYellowBox === false && discipline.discipline < 0.55) return false;
-  if (discipline.discipline < 0.4 && getDriverTraits(v).riskTolerance >= 0.72) return false;
+  if (v.respectsYellowBox === false && discipline.discipline < 0.55) return undefined;
+  if (discipline.discipline < 0.4 && getDriverTraits(v).riskTolerance >= 0.72) return undefined;
 
   const zones = topology.conflictsByPathKey[v.pathKey];
-  if (!zones || zones.length === 0) return false;
+  if (!zones || zones.length === 0) return undefined;
 
   const queried = spatialHash.queryRadius(v.x, v.y, 46, queryBuf);
   const nearby = queried.length > 0 ? queried : vehicles;
@@ -559,11 +559,12 @@ export function shouldHoldForConflictCorridor(
       if (other.originArm !== otherArm || other.isSlipLane || other.isUTurn) continue;
       if (other.pathKey !== otherPathKey && other.turn !== otherMovement) continue;
       if (other.speed >= 0.75 || (other.boxWaitTime ?? 0) < 0.6) continue;
+      if (other.exitLineDist - other.distanceAlongPath < 1.2 && other.speed >= 0.4) continue;
 
       const otherFront = other.distanceAlongPath + other.length * 0.5;
       const otherRear = other.distanceAlongPath - other.length * 0.5;
       if (otherFront >= otherConflictS - 3.2 && otherRear <= otherConflictS + 2.8) {
-        return true;
+        return other.id;
       }
     }
   }
@@ -574,6 +575,7 @@ export function shouldHoldForConflictCorridor(
     const other = nearby[i];
     if (other.id === v.id || other.isSlipLane || other.isUTurn) continue;
     if (other.speed >= 0.65) continue;
+    if (other.exitLineDist - other.distanceAlongPath < 1.2 && other.speed >= 0.4) continue;
 
     const otherFront = other.distanceAlongPath + other.length * 0.5;
     const otherRear = other.distanceAlongPath - other.length * 0.5;
@@ -605,7 +607,7 @@ export function shouldHoldForConflictCorridor(
     }
 
     if (projectedOtherRear - v.stopLineDist < v.length + 1.8) {
-      return true;
+      return other.id;
     }
 
     if (other.destArm === v.destArm || other.distanceAlongPath - other.stopLineDist <= 7.5) {
@@ -615,13 +617,27 @@ export function shouldHoldForConflictCorridor(
         const cz = zones[z];
         const myConflictS = cz.pathKeyA === v.pathKey ? cz.sA : cz.sB;
         if (vStoppedFront >= myConflictS - 1.6 && vStoppedRear <= myConflictS + 1.6) {
-          return true;
+          return other.id;
         }
       }
     }
   }
 
-  return false;
+  return undefined;
+}
+
+export function shouldHoldForConflictCorridor(
+  v: SimVehicle,
+  vehicles: readonly SimVehicle[],
+  topology: CompiledTopology,
+  spatialHash: SpatialHashGrid,
+  discipline: DisciplineParams,
+  queryBuf: SimVehicle[]
+): boolean {
+  return (
+    findConflictCorridorBlockerId(v, vehicles, topology, spatialHash, discipline, queryBuf) !==
+    undefined
+  );
 }
 
 /**

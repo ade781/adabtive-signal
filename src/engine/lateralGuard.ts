@@ -517,6 +517,15 @@ export function resolveAllZoneOBBSeparation(
     return armGeom.halfMedian - center + Math.min(0.1, v.width * 0.15);
   };
 
+  const getCurbMaxLat = (v: SimVehicle): number | null => {
+    const armGeom = armsById?.[v.originArm];
+    if (!armGeom) return null;
+    const center = armGeom.inLaneCenters[v.laneIndex];
+    if (center === undefined) return null;
+    // Exact maximum lateralOffset before body climbs onto the outer sidewalk
+    return armGeom.halfMedian + armGeom.inWidth - center - Math.min(0.1, v.width * 0.15);
+  };
+
   let resolvedPairs = 0;
 
   for (let i = 0; i < n; i++) {
@@ -574,16 +583,21 @@ export function resolveAllZoneOBBSeparation(
               !v.isSlipLane &&
               !v.isUTurn &&
               v.distanceAlongPath < v.stopLineDist - 2.0;
-            // Prevent pushing a non-overtaking vehicle deeper across the centerline into oncoming traffic
+            // Prevent pushing a non-overtaking vehicle deeper across centerline or onto outer sidewalk
             if (
               onApproach &&
-              (!v.overtakeState || v.overtakeState === 'none') &&
-              v.laneIndex === 0
+              (!v.overtakeState || v.overtakeState === 'none')
             ) {
               const minLat = getCenterlineMinLat(v);
+              const maxLat = getCurbMaxLat(v);
               const dLat = cx * obb.sinH - cy * obb.cosH;
               if (minLat !== null && dLat < 0 && v.lateralOffset + dLat < minLat) {
                 const allowedDLat = Math.min(0, minLat - v.lateralOffset);
+                const removeLat = dLat - allowedDLat;
+                cx -= removeLat * obb.sinH;
+                cy += removeLat * obb.cosH;
+              } else if (maxLat !== null && dLat > 0 && v.lateralOffset + dLat > maxLat) {
+                const allowedDLat = Math.max(0, maxLat - v.lateralOffset);
                 const removeLat = dLat - allowedDLat;
                 cx -= removeLat * obb.sinH;
                 cy += removeLat * obb.cosH;
@@ -645,13 +659,18 @@ export function resolveAllZoneOBBSeparation(
                 b.distanceAlongPath < b.stopLineDist - 2.0;
               if (
                 bOnApproach &&
-                (!b.overtakeState || b.overtakeState === 'none') &&
-                b.laneIndex === 0
+                (!b.overtakeState || b.overtakeState === 'none')
               ) {
                 const minLatB = getCenterlineMinLat(b);
+                const maxLatB = getCurbMaxLat(b);
                 const dLat = shiftBX * _obbB.sinH - shiftBY * _obbB.cosH;
                 if (minLatB !== null && dLat < 0 && b.lateralOffset + dLat < minLatB) {
                   const allowedDLat = Math.min(0, minLatB - b.lateralOffset);
+                  const removeLat = dLat - allowedDLat;
+                  shiftBX -= removeLat * _obbB.sinH;
+                  shiftBY += removeLat * _obbB.cosH;
+                } else if (maxLatB !== null && dLat > 0 && b.lateralOffset + dLat > maxLatB) {
+                  const allowedDLat = Math.max(0, maxLatB - b.lateralOffset);
                   const removeLat = dLat - allowedDLat;
                   shiftBX -= removeLat * _obbB.sinH;
                   shiftBY += removeLat * _obbB.cosH;

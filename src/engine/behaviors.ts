@@ -455,6 +455,19 @@ export function findBlockingLeader(
     const forwardProj = dx * cosH + dy * sinH;
     const latProj = Math.abs(-dx * sinH + dy * cosH);
 
+    // Prevent exiting/in-box vehicles from falsely locking onto traffic legally stopped
+    // behind the opposite approach's red stop line (unless genuinely head-on overlapping)
+    if (
+      (vInsideBox || v.hasExitedIntersection) &&
+      !vInOncomingPass &&
+      other.originArm === v.destArm &&
+      other.distanceAlongPath < other.stopLineDist - 0.5 &&
+      other.speed < 0.8 &&
+      latProj >= (myEffW + otherEffW) * 0.42
+    ) {
+      continue;
+    }
+
     // Main-road traffic has strict right-of-way over a slip-lane vehicle whose front bumper is still behind its merge yield line
     // (only skip once the slip vehicle is well inside its separated channel past stopLineDist + 8m)
     if (

@@ -20,8 +20,8 @@ import {
   evaluatePriorityConflictYield,
   evaluateSvoCourtesyYield,
   evaluateZipperMergeGiveWay,
+  findConflictCorridorBlockerId,
   negotiateDeadlockPriority,
-  shouldHoldForConflictCorridor,
   shouldHoldForYellowBox,
 } from './conflictResolver';
 import { ConstraintArbitrator } from './constraintArbitrator';
@@ -1129,20 +1129,25 @@ export class TrafficSimulation {
    * Checks if the intersection box is occupied by vehicles from arms NOT participating in the same active phase.
    * This allows 2-phase simultaneous N+S / E+W movements without deadlocking each other!
    */
-  private isBoxOccupiedByConflictingArm(armId: string): boolean {
+  private findOccupiedBoxBlockerId(armId: string): number | undefined {
     const activeArms = this.getActivePhaseArmSet();
     const myArmInActivePhase = activeArms.has(armId) && !this.isAllRed;
     for (const other of this.vehicles) {
       if (other.originArm === armId || other.isSlipLane || other.isUTurn) continue;
       if (myArmInActivePhase && activeArms.has(other.originArm)) continue;
+      if (other.distanceAlongPath > other.exitLineDist - 1.5 && other.speed >= 2.0) continue;
       if (
         other.distanceAlongPath + other.length * 0.5 > other.stopLineDist + 0.5 &&
         other.distanceAlongPath - other.length * 0.5 < other.exitLineDist - 0.5
       ) {
-        return true;
+        return other.id;
       }
     }
-    return false;
+    return undefined;
+  }
+
+  private isBoxOccupiedByConflictingArm(armId: string): boolean {
+    return this.findOccupiedBoxBlockerId(armId) !== undefined;
   }
 
   private hasLeftTurnMergeConflict(v: SimVehicle, ltorGapMult = 1.0): boolean {
@@ -1298,8 +1303,8 @@ export class TrafficSimulation {
    * (defensive yields/moves, hurried/frustrated may briefly stubborn-delay or honk back).
    */
   private emitHornStimulus(sender: SimVehicle): void {
-    // Global audio/event rate guard so dense jams never emit 20+ horns/sec
-    if (this.simTime - this.lastHornEmitTime < 0.35) return;
+    // Global audio/event rate guard so dense jams never emit excessive horn spam
+    if (this.simTime - this.lastHornEmitTime < 1.0) return;
     this.lastHornEmitTime = this.simTime;
     const cosH = Math.cos(sender.heading);
     const sinH = Math.sin(sender.heading);
@@ -1877,7 +1882,6 @@ export class TrafficSimulation {
       const selfOffWrongSide =
         !v.hasExitedIntersection &&
         (!v.overtakeState || v.overtakeState === 'none') &&
-        v.laneIndex === 0 &&
         myGlobalLatNow < (armGeom?.halfMedian ?? 0) - 0.15;
       const isOncomingLeader =
         blockingLeader !== null &&
@@ -2043,29 +2047,31 @@ export class TrafficSimulation {
 
         const effComfortDecel = Math.max(0.8, v.comfortDecel * weather.comfortDecelMult);
         const minBoxHoldDist = (v.speed * v.speed) / (2 * effComfortDecel * 1.4);
-        const holdForOccupiedBox =
-          light === 'green' &&
-          distToStop < 16.0 &&
-          distToStop >= minBoxHoldDist &&
-          this.isBoxOccupiedByConflictingArm(v.originArm);
+        const occupiedBoxBlockerId =
+          light === 'green' && distToStop < 16.0 && distToStop >= minBoxHoldDist
+            ? this.findOccupiedBoxBlockerId(v.originArm)
+            : undefined;
+        const holdForOccupiedBox = occupiedBoxBlockerId !== undefined;
 
         // Yellow Box Junction Awareness (No. 8) + Preventive Space-Time Box Conflict Corridor Check (Phase 2)
         const holdYellowBox =
           light === 'green' &&
           distToStop >= Math.max(0.15, minBoxHoldDist * 0.65) &&
           shouldHoldForYellowBox(v, yellowBoxEnabled, this.vehicles, this.compiledTopology);
-        const holdConflictCorridor =
+        const conflictBlockerId =
           !holdYellowBox &&
           light === 'green' &&
-          distToStop >= Math.max(0.15, minBoxHoldDist * 0.65) &&
-          shouldHoldForConflictCorridor(
-            v,
-            this.vehicles,
-            this.compiledTopology,
-            this.spatialHash,
-            discipline,
-            this.queryBufB
-          );
+          distToStop >= Math.max(0.15, minBoxHoldDist * 0.65)
+            ? findConflictCorridorBlockerId(
+                v,
+                this.vehicles,
+                this.compiledTopology,
+                this.spatialHash,
+                discipline,
+                this.queryBufB
+              )
+            : undefined;
+        const holdConflictCorridor = conflictBlockerId !== undefined;
         if (holdYellowBox) {
           v.holdingYellowBox = true;
         }
@@ -2088,7 +2094,19 @@ export class TrafficSimulation {
               : stopForYellow
                 ? 'signal-yellow'
                 : 'signal-red';
-          this.arbitrator.proposeValues(sigKind, '', nearestGap, 0, Infinity, undefined, true);
+          this.arbitrator.proposeValues(
+            sigKind,
+            '',
+            nearestGap,
+            0,
+            Infinity,
+            holdConflictCorridor
+              ? conflictBlockerId
+              : holdForOccupiedBox
+                ? occupiedBoxBlockerId
+                : undefined,
+            true
+          );
           if (holdYellowBox && !wasHoldingYB) {
             this.yellowBoxHoldCount += 1;
             this.archetypeStats[vTraits.archetype].yellowBoxHolds += 1;
@@ -3488,12 +3506,20 @@ export class TrafficSimulation {
         (Math.abs(v.lateralOffset) > lw * 0.35 || sameArmBlocked === false) &&
         (v.stuckTimer ?? 0) >= 12.0;
       const myGlobalLatPost = getGlobalLat(v.laneIndex, v.lateralOffset, lw, armGeom?.inLaneCenters);
+      const approachOffCurb =
+        !v.isPlayerControlled &&
+        v.inIncidentId === undefined &&
+        !v.hasExitedIntersection &&
+        armGeom !== undefined &&
+        myGlobalLatPost > armGeom.halfMedian + armGeom.inWidth + 0.25;
+      if (approachOffCurb) {
+        v.targetLateralOffset = Math.min(v.targetLateralOffset, 0);
+      }
       const approachWrongLane =
         !v.isPlayerControlled &&
         v.inIncidentId === undefined &&
         !v.hasExitedIntersection &&
         (!v.overtakeState || v.overtakeState === 'none') &&
-        v.laneIndex === 0 &&
         myGlobalLatPost < (armGeom?.halfMedian ?? 0) - 0.15;
       if (approachWrongLane && (v.stuckTimer ?? 0) >= 6.0) {
         v.targetLateralOffset = 0;
@@ -3667,6 +3693,26 @@ export class TrafficSimulation {
           }
           if (!v.isPlayerControlled && !v.isReversing && Math.abs(proj.lateralOffset - v.lateralOffset) < 2.2) {
             v.lateralOffset = proj.lateralOffset;
+          }
+        }
+        // Keep approach steering target inside the outer curb so motors never ride onto sidewalks
+        if (
+          armGeom &&
+          !v.isPlayerControlled &&
+          !v.hasExitedIntersection &&
+          !v.isSlipLane &&
+          !v.isUTurn &&
+          v.distanceAlongPath < v.stopLineDist - 1.5 &&
+          (!v.overtakeState || v.overtakeState === 'none')
+        ) {
+          const curGL = getGlobalLat(v.laneIndex, v.lateralOffset, lw, armGeom.inLaneCenters);
+          const maxGL = armGeom.halfMedian + armGeom.inWidth + (v.shoulderSneakActive ? 0.3 : 0.1) - Math.min(0.1, v.width * 0.15);
+          if (curGL > maxGL) {
+            v.targetLateralOffset -= curGL - maxGL;
+            const pushIn = Math.min(0.12, curGL - maxGL);
+            v.lateralOffset -= pushIn;
+            v.x -= Math.sin(v.heading) * pushIn;
+            v.y += Math.cos(v.heading) * pushIn;
           }
         }
         updateArticulatedTrailer(v, articulationEnabled, dt);
