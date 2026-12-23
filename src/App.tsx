@@ -1219,6 +1219,7 @@ function AppContent() {
         recorder={flightRecorderRef.current}
         snapshot={snapshotRef.current}
         seed={liveMode === 'live' ? liveSeed : sim.getSeed()}
+        isLive={liveMode === 'live'}
         onClose={() => setLogModalTargetId(undefined)}
       />
 

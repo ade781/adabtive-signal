@@ -546,22 +546,58 @@ export function resolveAllZoneOBBSeparation(
           const magA = push * (wA * invSumW);
           const magB = push * (wB * invSumW);
 
+          const applyClampedObbShift = (
+            v: SimVehicle,
+            obb: OBB2D,
+            sx: number,
+            sy: number
+          ): void => {
+            if (v.isPlayerControlled) {
+              v.x += sx;
+              v.y += sy;
+              return;
+            }
+            let cx = sx;
+            let cy = sy;
+            const onApproach =
+              !v.hasExitedIntersection &&
+              !v.isSlipLane &&
+              !v.isUTurn &&
+              v.distanceAlongPath < v.stopLineDist - 2.0;
+            // Prevent pushing a non-overtaking vehicle deeper across the centerline into oncoming traffic
+            if (
+              onApproach &&
+              (!v.overtakeState || v.overtakeState === 'none') &&
+              v.laneIndex === 0
+            ) {
+              const dLat = cx * obb.sinH - cy * obb.cosH;
+              if (dLat < 0 && v.lateralOffset + dLat < -0.55) {
+                const allowedDLat = Math.min(0, -0.55 - v.lateralOffset);
+                const removeLat = dLat - allowedDLat;
+                cx -= removeLat * obb.sinH;
+                cy += removeLat * obb.cosH;
+              }
+            }
+            // Prevent shoving vehicles backward past the spawn edge
+            if (onApproach && v.distanceAlongPath <= 1.5) {
+              const dFwd = cx * obb.cosH + cy * obb.sinH;
+              if (dFwd < 0) {
+                cx -= dFwd * obb.cosH;
+                cy -= dFwd * obb.sinH;
+              }
+            }
+            v.x += cx;
+            v.y += cy;
+            v.lateralOffset += cx * obb.sinH - cy * obb.cosH;
+          };
+
           const shiftAX = -nx * magA;
           const shiftAY = -ny * magA;
           const shiftBX = nx * magB;
           const shiftBY = ny * magB;
 
-          a.x += shiftAX;
-          a.y += shiftAY;
-          b.x += shiftBX;
-          b.y += shiftBY;
-
-          if (!a.isPlayerControlled) {
-            a.lateralOffset += shiftAX * _obbA.sinH - shiftAY * _obbA.cosH;
-          }
-          if (!b.isPlayerControlled) {
-            b.lateralOffset += shiftBX * _obbB.sinH - shiftBY * _obbB.cosH;
-          }
+          applyClampedObbShift(a, _obbA, shiftAX, shiftAY);
+          applyClampedObbShift(b, _obbB, shiftBX, shiftBY);
 
           _obbA.x = a.x;
           _obbA.y = a.y;
@@ -588,13 +624,31 @@ export function resolveAllZoneOBBSeparation(
               ny = -ny;
             }
             const push = Math.min(_obbManifold.penetration, cap);
-            const shiftBX = nx * push;
-            const shiftBY = ny * push;
-            b.x += shiftBX;
-            b.y += shiftBY;
+            let shiftBX = nx * push;
+            let shiftBY = ny * push;
             if (!b.isPlayerControlled) {
+              const bOnApproach =
+                !b.hasExitedIntersection &&
+                !b.isSlipLane &&
+                !b.isUTurn &&
+                b.distanceAlongPath < b.stopLineDist - 2.0;
+              if (
+                bOnApproach &&
+                (!b.overtakeState || b.overtakeState === 'none') &&
+                b.laneIndex === 0
+              ) {
+                const dLat = shiftBX * _obbB.sinH - shiftBY * _obbB.cosH;
+                if (dLat < 0 && b.lateralOffset + dLat < -0.55) {
+                  const allowedDLat = Math.min(0, -0.55 - b.lateralOffset);
+                  const removeLat = dLat - allowedDLat;
+                  shiftBX -= removeLat * _obbB.sinH;
+                  shiftBY += removeLat * _obbB.cosH;
+                }
+              }
               b.lateralOffset += shiftBX * _obbB.sinH - shiftBY * _obbB.cosH;
             }
+            b.x += shiftBX;
+            b.y += shiftBY;
             resolvedPairs++;
           }
         }

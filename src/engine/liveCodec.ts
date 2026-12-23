@@ -173,8 +173,15 @@ function encodeSigCode(v: Vehicle): number {
   // Low 2 bits: turnSignal (0=none, 1=left, 2=right)
   // Bits 2-3: laneChangeDir (0=none, 1=left, 2=right)
   // Bits 4-5: pendingLaneChangeDir (0=none, 1=left, 2=right)
+  // Bits 6-7: destArmIdx (0=north, 1=east, 2=south, 3=west) -> 0 extra bytes!
   const enc = (d?: 'left' | 'right' | null) => (d === 'left' ? 1 : d === 'right' ? 2 : 0);
-  return enc(v.turnSignal) | (enc(v.laneChangeDir) << 2) | (enc(v.pendingLaneChangeDir) << 4);
+  const destIdx = Math.max(0, ARM_SHORT_LIST.indexOf(v.destArm as (typeof ARM_SHORT_LIST)[number]));
+  return (
+    enc(v.turnSignal) |
+    (enc(v.laneChangeDir) << 2) |
+    (enc(v.pendingLaneChangeDir) << 4) |
+    ((destIdx & 3) << 6)
+  );
 }
 
 function decodeDir(code: number): 'left' | 'right' | null {
@@ -267,11 +274,14 @@ export function encodeHotPacket(args: {
   return pkt;
 }
 
+export const LIVE_COLD_MAX_PHASES = 24;
+export const LIVE_COLD_MAX_CYCLES = 12;
+
 export function encodeColdPacket(snapshot: SimSnapshot, includeConfig: boolean): LiveColdPacket {
   const pkt: LiveColdPacket = {
     type: 'cold',
-    ph: snapshot.stats.phaseHistory,
-    cy: snapshot.stats.cycleHistory,
+    ph: snapshot.stats.phaseHistory.slice(0, LIVE_COLD_MAX_PHASES),
+    cy: snapshot.stats.cycleHistory.slice(0, LIVE_COLD_MAX_CYCLES),
     drv: snapshot.stats.driverStats,
   };
   if (includeConfig) {
@@ -334,6 +344,7 @@ export function applyHotPacket(state: LiveDecoderState, pkt: LiveHotPacket): Sim
     const tr = t[18];
 
     const vClass = VCLASS_LIST[t[1]] ?? 'car';
+    const destArm = ARM_SHORT_LIST[(sigCode >> 6) & 3] ?? originArm;
     const veh: Vehicle = {
       id,
       vClass,
@@ -341,7 +352,7 @@ export function applyHotPacket(state: LiveDecoderState, pkt: LiveHotPacket): Sim
       archetype: ARCH_LIST[t[3]] ?? 'commuter',
       turn: TURN_LIST[t[4]] ?? 'straight',
       originArm,
-      destArm: originArm,
+      destArm,
       laneIndex: 0,
       lateralOffset: t[9],
       length: t[16],

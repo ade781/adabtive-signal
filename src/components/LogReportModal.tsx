@@ -6,6 +6,7 @@ import {
   FlightRecorder,
   resolveLogsApiUrl,
 } from '../engine/flightRecorder';
+import { fetchLiveFlightLog } from '../engine/liveClient';
 import { SimSnapshot } from '../engine/types';
 
 export interface LogReportModalProps {
@@ -14,6 +15,7 @@ export interface LogReportModalProps {
   recorder: FlightRecorder;
   snapshot: SimSnapshot;
   seed: number;
+  isLive?: boolean;
   onClose: () => void;
 }
 
@@ -29,14 +31,17 @@ export const LogReportModal: React.FC<LogReportModalProps> = ({
   recorder,
   snapshot,
   seed,
+  isLive = false,
   onClose,
 }) => {
   const [note, setNote] = useState('');
   const [status, setStatus] = useState<SubmitState>({ kind: 'idle' });
   const [copied, setCopied] = useState(false);
+  const [serverBundle, setServerBundle] = useState<FlightLogBundle | null>(null);
+  const [loadingServerLog, setLoadingServerLog] = useState(false);
 
-  // Build snapshot bundle once when modal opens (never rebuild per keystroke!)
-  const baseBundle: FlightLogBundle | null = useMemo(() => {
+  // Build local fallback snapshot once when modal opens (never rebuild per keystroke!)
+  const localBundle: FlightLogBundle | null = useMemo(() => {
     if (!open) return null;
     return recorder.buildBundle({
       snapshot,
@@ -47,18 +52,36 @@ export const LogReportModal: React.FC<LogReportModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, focusVehicleId]);
 
+  useEffect(() => {
+    if (!open) {
+      setServerBundle(null);
+      setLoadingServerLog(false);
+      return;
+    }
+    setNote('');
+    setStatus({ kind: 'idle' });
+    setCopied(false);
+    setServerBundle(null);
+    if (!isLive) return;
+
+    let cancelled = false;
+    setLoadingServerLog(true);
+    void fetchLiveFlightLog(focusVehicleId).then((bundle) => {
+      if (cancelled) return;
+      if (bundle) setServerBundle(bundle);
+      setLoadingServerLog(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, focusVehicleId, isLive]);
+
+  const baseBundle = serverBundle ?? localBundle;
+
   const baseSizeKb = useMemo(() => {
     if (!baseBundle) return 0;
     return Math.max(1, Math.round(JSON.stringify(baseBundle).length / 1024));
   }, [baseBundle]);
-
-  useEffect(() => {
-    if (open) {
-      setNote('');
-      setStatus({ kind: 'idle' });
-      setCopied(false);
-    }
-  }, [open, focusVehicleId]);
 
   useEffect(() => {
     if (!open) return;
@@ -154,6 +177,14 @@ export const LogReportModal: React.FC<LogReportModalProps> = ({
               <p className="text-[11px] text-slate-500">
                 Seed <span className="font-mono">{baseBundle.meta.seed}</span> · t=
                 <span className="font-mono">{baseBundle.meta.simTime.toFixed(1)}s</span>
+                {' · '}
+                <span className={serverBundle ? 'text-teal-700 font-medium' : 'text-slate-500'}>
+                  {loadingServerLog
+                    ? 'Memuat log server...'
+                    : serverBundle
+                      ? 'Autoritatif VPS'
+                      : 'Lokal'}
+                </span>
               </p>
             </div>
           </div>
@@ -241,7 +272,7 @@ export const LogReportModal: React.FC<LogReportModalProps> = ({
             <button
               type="button"
               onClick={handleSendToVps}
-              disabled={status.kind === 'sending'}
+              disabled={status.kind === 'sending' || loadingServerLog}
               className="inline-flex items-center gap-1.5 rounded-md bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60 transition-colors duration-100"
             >
               <Send className="w-3.5 h-3.5" />

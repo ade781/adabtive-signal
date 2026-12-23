@@ -331,7 +331,12 @@ export class FlightRecorder {
       this.stuckBoxIds.delete(v.id);
     }
 
-    // 2. Stuck mid-road on green / exit leg (> 3.5s)
+    // 2. Stuck mid-road on green (> 6.5s) or exit leg (> 3.5s)
+    // Skip deep approach queue vehicles right after signal flips green to avoid false stuck floods
+    const inDeepGreenQueue =
+      !v.hasExitedIntersection &&
+      originColor === 'green' &&
+      v.stopLineDist - v.distanceAlongPath > 12.0;
     const stoppedNotSignal =
       v.speed < 0.25 &&
       !v.isReversing &&
@@ -339,11 +344,12 @@ export class FlightRecorder {
       !v.holdingYellowBox &&
       v.inIncidentId === undefined &&
       (v.hasExitedIntersection || originColor === 'green');
+    const stuckThreshold = v.hasExitedIntersection ? 3.5 : inDeepGreenQueue ? 12.0 : 6.5;
     if (stoppedNotSignal) {
       const start = this.stuckRoadSince.get(v.id);
       if (start === undefined) {
         this.stuckRoadSince.set(v.id, t);
-      } else if (t - start >= 3.5 && !this.stuckRoadLogged.has(v.id)) {
+      } else if (t - start >= stuckThreshold && !this.stuckRoadLogged.has(v.id)) {
         this.stuckRoadLogged.add(v.id);
         this.stuckCounts.set(v.id, (this.stuckCounts.get(v.id) ?? 0) + 1);
         this.pushEvent({

@@ -5,6 +5,8 @@ import {
   encodeColdPacket,
   encodeHotPacket,
   encodeVehicleTuple,
+  LIVE_COLD_MAX_CYCLES,
+  LIVE_COLD_MAX_PHASES,
 } from '../liveCodec';
 import { TrafficSimulation } from '../simulation';
 
@@ -47,6 +49,15 @@ assert(
   'Decoded coordinates must stay within 0.02m'
 );
 assert(decoded1.vehicles[0].spriteKey === snap1.vehicles[0].spriteKey, 'Sprite dictionary lookup must match');
+assert(
+  decoded1.vehicles.every((dv, idx) => dv.destArm === snap1.vehicles[idx].destArm),
+  'Decoded destArm must match original destArm via 2-bit sigCode'
+);
+assert(
+  (cold1.ph?.length ?? 0) <= LIVE_COLD_MAX_PHASES &&
+    (cold1.cy?.length ?? 0) <= LIVE_COLD_MAX_CYCLES,
+  'Cold packet history must be capped to keep SSE lean'
+);
 
 // Advance simulation and verify automatic prevX/prevY/prevHeading for smooth client interpolation
 for (let i = 0; i < 4; i++) sim.step(0.05);

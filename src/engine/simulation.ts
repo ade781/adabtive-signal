@@ -181,6 +181,7 @@ export class TrafficSimulation {
   private playerInput: ManualInputState | null = null;
   private interventionCooldownSec = 0;
   private lastScreechEmitTime = -10;
+  private lastHornEmitTime = -10;
   private lastChallengeCompleted = false;
 
   private spawnAccum = { motor: 0, car: 0, heavy: 0 };
@@ -470,6 +471,7 @@ export class TrafficSimulation {
     this.playerInput = null;
     this.interventionCooldownSec = 0;
     this.lastScreechEmitTime = -10;
+    this.lastHornEmitTime = -10;
     this.lastChallengeCompleted = false;
     this.forcedEmergencyArm = null;
     this.emergencyPreemption = { active: false, armId: null, vehicleId: null };
@@ -1296,6 +1298,9 @@ export class TrafficSimulation {
    * (defensive yields/moves, hurried/frustrated may briefly stubborn-delay or honk back).
    */
   private emitHornStimulus(sender: SimVehicle): void {
+    // Global audio/event rate guard so dense jams never emit 20+ horns/sec
+    if (this.simTime - this.lastHornEmitTime < 0.35) return;
+    this.lastHornEmitTime = this.simTime;
     const cosH = Math.cos(sender.heading);
     const sinH = Math.sin(sender.heading);
     const nearby = this.spatialHash.queryRadius(sender.x, sender.y, 26, this.queryBufB);
@@ -1330,11 +1335,12 @@ export class TrafficSimulation {
         } else if (
           i === 0 &&
           (tTraits.archetype === 'hurried' || tTraits.archetype === 'courier') &&
-          (target.frustration ?? 0) > 0.45 &&
+          (target.frustration ?? 0) > 0.65 &&
+          (target.hornCooldown ?? 0) <= 0 &&
           (target.hornChainTimer ?? 0) <= 0
         ) {
           // Aggressive driver honks back briefly / hesitates in stubbornness
-          target.hornChainTimer = 0.35 + this.rng() * 0.35;
+          target.hornChainTimer = 0.45 + this.rng() * 0.45;
           target.hesitationTimer = Math.max(target.hesitationTimer ?? 0, 0.22);
         }
       }
@@ -1866,12 +1872,26 @@ export class TrafficSimulation {
       v.leaderId = blockingLeader ? blockingLeader.id : undefined;
       const physicalGap = nearestGap;
       const physicalLeadSpeed = leadSpeed;
-      if (blockingLeader !== null && Number.isFinite(nearestGap)) {
+      const vInsideBox = frontBumper > v.stopLineDist + 0.05 && !v.hasExitedIntersection;
+      const selfOffWrongSide =
+        !v.hasExitedIntersection &&
+        (!v.overtakeState || v.overtakeState === 'none') &&
+        v.laneIndex === 0 &&
+        v.lateralOffset < -0.65;
+      const isOncomingLeader =
+        blockingLeader !== null &&
+        blockingLeader.destArm === v.originArm &&
+        blockingLeader.originArm !== v.originArm;
+      const ignoreOncomingLock = selfOffWrongSide && isOncomingLeader && !vInsideBox;
+      if (ignoreOncomingLock) {
+        v.targetLateralOffset = 0;
+      }
+      if (blockingLeader !== null && Number.isFinite(nearestGap) && !ignoreOncomingLock) {
         this.arbitrator.proposeValues('leader', '', nearestGap, leadSpeed, Infinity, blockingLeader.id, false);
       }
-      const vInsideBox = frontBumper > v.stopLineDist + 0.05 && !v.hasExitedIntersection;
       const hasBlockingLeader =
         !isSqueezingPast &&
+        !ignoreOncomingLock &&
         blockingLeader !== null &&
         ((blockingLeader.originArm === v.originArm &&
           (blockingLeader.laneIndex === v.laneIndex || blockingLeader.turn === v.turn)) ||
@@ -2045,7 +2065,7 @@ export class TrafficSimulation {
             discipline,
             this.queryBufB
           );
-        if (holdYellowBox || holdConflictCorridor) {
+        if (holdYellowBox) {
           v.holdingYellowBox = true;
         }
 
@@ -2068,7 +2088,7 @@ export class TrafficSimulation {
                 ? 'signal-yellow'
                 : 'signal-red';
           this.arbitrator.proposeValues(sigKind, '', nearestGap, 0, Infinity, undefined, true);
-          if ((holdYellowBox || holdConflictCorridor) && !wasHoldingYB) {
+          if (holdYellowBox && !wasHoldingYB) {
             this.yellowBoxHoldCount += 1;
             this.archetypeStats[vTraits.archetype].yellowBoxHolds += 1;
           }
@@ -2191,7 +2211,9 @@ export class TrafficSimulation {
                 resv.blockerId,
                 hardHold
               );
-              v.holdingYellowBox = true;
+              if (yellowBoxEnabled) {
+                v.holdingYellowBox = true;
+              }
             }
           }
         }
@@ -3196,10 +3218,14 @@ export class TrafficSimulation {
       ) {
         if (light === 'green' && blockingLeader.speed < 0.4 && (blockingLeader.reactionTimer > 0.12 || blockingLeader.dropOffState === 'stopped') && vTraits.hornUseTendency > 0.25) {
           this.emitHornStimulus(v);
-          v.hornCooldown = 2.6 + (1 - vTraits.hornUseTendency) * 2.5;
-        } else if ((v.frustration ?? 0) > 0.72 && blockingLeader.speed < 1.5 && this.rng() < 0.04 * vTraits.hornUseTendency) {
+          v.hornCooldown = 4.5 + (1 - vTraits.hornUseTendency) * 3.0;
+        } else if (
+          (v.frustration ?? 0) > 0.78 &&
+          blockingLeader.speed < 1.2 &&
+          this.rng() < Math.min(0.15, 0.12 * dt * vTraits.hornUseTendency)
+        ) {
           this.emitHornStimulus(v);
-          v.hornCooldown = 3.5;
+          v.hornCooldown = 6.5 + (1 - vTraits.hornUseTendency) * 4.0;
         } else if (v.overtakeState === 'pull_out' && (v.flashActiveTimer ?? 0) <= 0 && vTraits.hornUseTendency >= 0.35) {
           this.emitFlashStimulus(v);
         }
@@ -3460,8 +3486,21 @@ export class TrafficSimulation {
         v.hasExitedIntersection &&
         (Math.abs(v.lateralOffset) > lw * 0.35 || sameArmBlocked === false) &&
         (v.stuckTimer ?? 0) >= 12.0;
-      if (hardBoxStall || hardExitWrongLaneStall) {
-        const baseDist = Math.max(v.distanceAlongPath + 2.0, v.exitLineDist + 1.5);
+      const approachWrongLane =
+        !v.isPlayerControlled &&
+        v.inIncidentId === undefined &&
+        !v.hasExitedIntersection &&
+        (!v.overtakeState || v.overtakeState === 'none') &&
+        v.laneIndex === 0 &&
+        v.lateralOffset < -0.55;
+      if (approachWrongLane && (v.stuckTimer ?? 0) >= 6.0) {
+        v.targetLateralOffset = 0;
+      }
+      const hardApproachWrongLaneStall = approachWrongLane && (v.stuckTimer ?? 0) >= 10.0;
+      if (hardBoxStall || hardExitWrongLaneStall || hardApproachWrongLaneStall) {
+        const baseDist = hardApproachWrongLaneStall
+          ? Math.max(1.5, Math.min(v.stopLineDist - 2.0, v.distanceAlongPath + 1.0))
+          : Math.max(v.distanceAlongPath + 2.0, v.exitLineDist + 1.5);
         const maxSafeDist = v.totalPathLength - 0.5;
         let chosenDist: number | null = null;
         let chosenPt: { x: number; y: number; heading: number } | null = null;
@@ -3616,12 +3655,13 @@ export class TrafficSimulation {
         // Read-only progress projection (sync backward too if OBB separation pushed vehicle back)
         const proj = projectPoseToPathProgress(v, v.path, v.distanceAlongPath);
         if (Math.abs(proj.distanceAlongPath - v.distanceAlongPath) < 6.0) {
+          const clampedProjDist = Math.max(1.0, proj.distanceAlongPath);
           if (v.isReversing) {
-            v.distanceAlongPath = Math.min(v.distanceAlongPath, proj.distanceAlongPath);
-          } else if (v.distanceAlongPath - proj.distanceAlongPath > 0.35) {
-            v.distanceAlongPath = proj.distanceAlongPath;
+            v.distanceAlongPath = Math.max(1.0, Math.min(v.distanceAlongPath, clampedProjDist));
+          } else if (v.distanceAlongPath - clampedProjDist > 0.35) {
+            v.distanceAlongPath = clampedProjDist;
           } else {
-            v.distanceAlongPath = Math.max(v.distanceAlongPath, proj.distanceAlongPath);
+            v.distanceAlongPath = Math.max(v.distanceAlongPath, clampedProjDist);
           }
           if (!v.isPlayerControlled && !v.isReversing && Math.abs(proj.lateralOffset - v.lateralOffset) < 2.2) {
             v.lateralOffset = proj.lateralOffset;

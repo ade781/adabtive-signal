@@ -83,22 +83,20 @@ export const TelemetryStrip: React.FC<TelemetryStripProps> = ({
               <button
                 type="button"
                 onClick={() => setHistoryTab('phase')}
-                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors duration-100 ${
-                  historyTab === 'phase'
+                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors duration-100 ${historyTab === 'phase'
                     ? 'bg-stone-900 text-white'
                     : 'text-stone-600 hover:bg-stone-200/70'
-                }`}
+                  }`}
               >
                 Per Fase ({stats.phaseHistory.length})
               </button>
               <button
                 type="button"
                 onClick={() => setHistoryTab('cycle')}
-                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors duration-100 ${
-                  historyTab === 'cycle'
+                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors duration-100 ${historyTab === 'cycle'
                     ? 'bg-stone-900 text-white'
                     : 'text-stone-600 hover:bg-stone-200/70'
-                }`}
+                  }`}
               >
                 Per Siklus ({stats.cycleHistory.length})
               </button>

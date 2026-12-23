@@ -1,3 +1,4 @@
+import type { FlightLogBundle } from './flightRecorder';
 import type { ManualInputState, SignalControlMode, SimConfig, Vehicle } from './types';
 
 export type LiveConnectionState = 'live' | 'reconnecting' | 'local';
@@ -44,6 +45,25 @@ export async function fetchLiveVehicleDetail(id: number): Promise<Vehicle | null
     if (!resp.ok) return null;
     const data = await resp.json();
     return data?.ok && data?.vehicle ? (data.vehicle as Vehicle) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchLiveFlightLog(
+  focusVehicleId: number | null
+): Promise<FlightLogBundle | null> {
+  try {
+    const qs =
+      focusVehicleId !== null
+        ? `?mode=vehicle&id=${encodeURIComponent(String(focusVehicleId))}`
+        : '?mode=global';
+    const resp = await fetch(resolveLiveApiUrl(`/log${qs}`));
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return data?.meta?.schema === 'adaptive-signal-flight-log/v1'
+      ? (data as FlightLogBundle)
+      : null;
   } catch {
     return null;
   }

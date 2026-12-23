@@ -2,6 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { TrafficSimulation, DEFAULT_CONFIG } from '../../src/engine/simulation';
+import { FlightRecorder } from '../../src/engine/flightRecorder';
 import { encodeColdPacket, encodeHotPacket } from '../../src/engine/liveCodec';
 import type { SimEvent } from '../../src/engine/simEvents';
 import type { SimConfig } from '../../src/engine/types';
@@ -14,7 +15,7 @@ const DEPLOY_SHA_FILE = process.env.DEPLOY_SHA_FILE || '/var/lib/adaptive-signal
 const SERVER_FIXED_HZ = 30; // ~50% less CPU than 60 Hz while preserving smooth kinematics
 const STEP_MS = 50; // 20 Hz outer physics tick
 const BROADCAST_MS = 200; // 5 Hz compact hot SSE broadcast (client interpolates smoothly at 60 FPS)
-const COLD_INTERVAL_MS = 3000; // History, driver stats, and heatmap refreshed every 3s
+const HEATMAP_COLD_MS = 10000; // Heatmap refreshed at most every 10s when history unchanged
 const CHECKPOINT_MS = 15000;
 const MAX_ACTION_BYTES = 128 * 1024;
 
@@ -73,6 +74,13 @@ sim.setSeed(persisted?.seed ?? 1337);
 if (!persisted) {
   for (let i = 0; i < 60; i++) sim.step(0.05);
 }
+
+const serverRecorder = new FlightRecorder();
+const processStartedAtMs = Date.now();
+let lastRatioWallMs = processStartedAtMs;
+let lastRatioSimTime = sim.getSnapshot().stats.simTime;
+let simRatioRecent = 1;
+let lastColdHistorySig = '';
 
 let seq = 0;
 let lastHotBytes = 0;
@@ -151,6 +159,7 @@ function broadcastCold(includeConfig: boolean): void {
   const jsonStr = JSON.stringify(pkt);
   lastColdBytes = Buffer.byteLength(jsonStr);
   lastColdSentMs = Date.now();
+  lastColdHistorySig = `${snap.stats.phaseHistory.length}:${snap.stats.phaseHistory[0]?.phaseNumber ?? 0}:${snap.stats.cycleHistory.length}:${snap.stats.cycleHistory[0]?.cycleNumber ?? 0}`;
   sendFrameToAll(jsonStr);
 }
 
@@ -170,9 +179,24 @@ const simTimer = setInterval(() => {
     for (let j = 0; j < evs.length; j++) {
       pendingEvents.push(evs[j]);
     }
+    if (evs.length > 0) {
+      serverRecorder.recordEvents(evs, sim.getSnapshot().stats.simTime);
+    }
   }
   if (pendingEvents.length > 96) {
     pendingEvents.splice(0, pendingEvents.length - 96);
+  }
+  // Authoritative FlightRecorder sampling (internally throttled to 4 Hz)
+  const snap = sim.getSnapshot();
+  serverRecorder.recordFrame(snap);
+  // Rolling 10s real-time ratio measurement
+  if (now - lastRatioWallMs >= 10000) {
+    const dWall = (now - lastRatioWallMs) / 1000;
+    const dSim = Math.max(0, snap.stats.simTime - lastRatioSimTime);
+    const expected = Math.max(0.1, dWall * speed);
+    simRatioRecent = Math.round((dSim / expected) * 100) / 100;
+    lastRatioWallMs = now;
+    lastRatioSimTime = snap.stats.simTime;
   }
 }, STEP_MS);
 
@@ -183,7 +207,9 @@ const broadcastTimer = setInterval(() => {
     return;
   }
   broadcastHot(false);
-  if (Date.now() - lastColdSentMs >= COLD_INTERVAL_MS) {
+  const snap = sim.getSnapshot();
+  const histSig = `${snap.stats.phaseHistory.length}:${snap.stats.phaseHistory[0]?.phaseNumber ?? 0}:${snap.stats.cycleHistory.length}:${snap.stats.cycleHistory[0]?.cycleNumber ?? 0}`;
+  if (histSig !== lastColdHistorySig || Date.now() - lastColdSentMs >= HEATMAP_COLD_MS) {
     broadcastCold(false);
   }
 }, BROADCAST_MS);
@@ -243,8 +269,12 @@ function handleAction(action: Record<string, unknown>): { ok: boolean; error?: s
     case 'reset':
       sim.setPlayerVehicle(null);
       sim.reset();
+      serverRecorder.reset();
       startedAtMs = Date.now();
       lastStepWallMs = Date.now();
+      lastRatioWallMs = lastStepWallMs;
+      lastRatioSimTime = 0;
+      simRatioRecent = 1;
       pendingEvents.length = 0;
       saveCheckpoint();
       sendColdConfig = true;
@@ -292,8 +322,12 @@ function handleAction(action: Record<string, unknown>): { ok: boolean; error?: s
       break;
     case 'setActiveChallenge':
       sim.setActiveChallenge(typeof action.challengeId === 'string' ? action.challengeId : null);
+      serverRecorder.reset();
       startedAtMs = Date.now();
       lastStepWallMs = Date.now();
+      lastRatioWallMs = lastStepWallMs;
+      lastRatioSimTime = 0;
+      simRatioRecent = 1;
       saveCheckpoint();
       sendColdConfig = true;
       break;
@@ -356,13 +390,29 @@ const server = http.createServer((req, res) => {
       vehicles: snap.vehicles.length,
       startedAtMs,
       uptimeSec,
+      sessionUptimeSec: Math.max(0, Math.floor((now - processStartedAtMs) / 1000)),
       simTime,
       simRatio: uptimeSec > 0 ? Math.round((simTime / uptimeSec) * 100) / 100 : 1,
+      simRatioRecent,
       hotBytes,
       coldBytes: lastColdBytes,
       estKbpsPerViewer: Math.round((hotBytes * (1000 / BROADCAST_MS)) / 1024),
       seq,
     });
+  }
+
+  if (req.method === 'GET' && urlPath === '/api/live/log') {
+    const idRaw = parsedUrl.searchParams.get('id');
+    const focusVehicleId = idRaw !== null && Number.isFinite(Number(idRaw)) ? Number(idRaw) : null;
+    const note = (parsedUrl.searchParams.get('note') || '').slice(0, 500);
+    const snap = sim.getSnapshot();
+    const bundle = serverRecorder.buildBundle({
+      snapshot: snap,
+      seed: sim.getSeed(),
+      note,
+      focusVehicleId,
+    });
+    return sendJson(res, 200, bundle);
   }
 
   if (req.method === 'GET' && urlPath === '/api/live/vehicle') {
