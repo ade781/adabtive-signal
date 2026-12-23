@@ -1873,11 +1873,12 @@ export class TrafficSimulation {
       const physicalGap = nearestGap;
       const physicalLeadSpeed = leadSpeed;
       const vInsideBox = frontBumper > v.stopLineDist + 0.05 && !v.hasExitedIntersection;
+      const myGlobalLatNow = getGlobalLat(v.laneIndex, v.lateralOffset, lw, armGeom?.inLaneCenters);
       const selfOffWrongSide =
         !v.hasExitedIntersection &&
         (!v.overtakeState || v.overtakeState === 'none') &&
         v.laneIndex === 0 &&
-        v.lateralOffset < -0.65;
+        myGlobalLatNow < (armGeom?.halfMedian ?? 0) - 0.15;
       const isOncomingLeader =
         blockingLeader !== null &&
         blockingLeader.destArm === v.originArm &&
@@ -3486,13 +3487,14 @@ export class TrafficSimulation {
         v.hasExitedIntersection &&
         (Math.abs(v.lateralOffset) > lw * 0.35 || sameArmBlocked === false) &&
         (v.stuckTimer ?? 0) >= 12.0;
+      const myGlobalLatPost = getGlobalLat(v.laneIndex, v.lateralOffset, lw, armGeom?.inLaneCenters);
       const approachWrongLane =
         !v.isPlayerControlled &&
         v.inIncidentId === undefined &&
         !v.hasExitedIntersection &&
         (!v.overtakeState || v.overtakeState === 'none') &&
         v.laneIndex === 0 &&
-        v.lateralOffset < -0.55;
+        myGlobalLatPost < (armGeom?.halfMedian ?? 0) - 0.15;
       if (approachWrongLane && (v.stuckTimer ?? 0) >= 6.0) {
         v.targetLateralOffset = 0;
       }
@@ -3701,7 +3703,13 @@ export class TrafficSimulation {
       this.config.physicsMode === 'legacy-rail'
     );
     // True 2D OBB/SAT separation across ALL zones (intersection box, exit legs, slip lanes, U-turns & trailer OBBs)
-    resolveAllZoneOBBSeparation(this.vehicles, this.spatialHash, this.queryBufB, 0.14);
+    resolveAllZoneOBBSeparation(
+      this.vehicles,
+      this.spatialHash,
+      this.queryBufB,
+      0.14,
+      this.compiledTopology.armsById
+    );
   }
 
   private countQueue(): number {

@@ -499,13 +499,23 @@ export function resolveAllZoneOBBSeparation(
   vehicles: SimVehicle[],
   spatialHash: SpatialHashGrid,
   queryBuf: SimVehicle[],
-  maxPushPerStep = 0.14
+  maxPushPerStep = 0.14,
+  armsById?: Record<string, CompiledArmGeometry>
 ): number {
   const n = vehicles.length;
   if (n < 2) return 0;
 
   const cap = Number.isFinite(maxPushPerStep) && maxPushPerStep > 0 ? maxPushPerStep : 0.14;
   spatialHash.rebuild(vehicles);
+
+  const getCenterlineMinLat = (v: SimVehicle): number | null => {
+    const armGeom = armsById?.[v.originArm];
+    if (!armGeom) return -1.55;
+    const center = armGeom.inLaneCenters[v.laneIndex];
+    if (center === undefined) return null;
+    // Exact minimum lateralOffset before body crosses centerline (halfMedian)
+    return armGeom.halfMedian - center + Math.min(0.1, v.width * 0.15);
+  };
 
   let resolvedPairs = 0;
 
@@ -570,9 +580,10 @@ export function resolveAllZoneOBBSeparation(
               (!v.overtakeState || v.overtakeState === 'none') &&
               v.laneIndex === 0
             ) {
+              const minLat = getCenterlineMinLat(v);
               const dLat = cx * obb.sinH - cy * obb.cosH;
-              if (dLat < 0 && v.lateralOffset + dLat < -0.55) {
-                const allowedDLat = Math.min(0, -0.55 - v.lateralOffset);
+              if (minLat !== null && dLat < 0 && v.lateralOffset + dLat < minLat) {
+                const allowedDLat = Math.min(0, minLat - v.lateralOffset);
                 const removeLat = dLat - allowedDLat;
                 cx -= removeLat * obb.sinH;
                 cy += removeLat * obb.cosH;
@@ -637,9 +648,10 @@ export function resolveAllZoneOBBSeparation(
                 (!b.overtakeState || b.overtakeState === 'none') &&
                 b.laneIndex === 0
               ) {
+                const minLatB = getCenterlineMinLat(b);
                 const dLat = shiftBX * _obbB.sinH - shiftBY * _obbB.cosH;
-                if (dLat < 0 && b.lateralOffset + dLat < -0.55) {
-                  const allowedDLat = Math.min(0, -0.55 - b.lateralOffset);
+                if (minLatB !== null && dLat < 0 && b.lateralOffset + dLat < minLatB) {
+                  const allowedDLat = Math.min(0, minLatB - b.lateralOffset);
                   const removeLat = dLat - allowedDLat;
                   shiftBX -= removeLat * _obbB.sinH;
                   shiftBY += removeLat * _obbB.cosH;
