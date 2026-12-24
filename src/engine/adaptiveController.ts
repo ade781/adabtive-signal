@@ -139,18 +139,18 @@ function getStarvationWait(config?: SimConfig): number {
   if (!config) return 60;
   const avgBaseGreen =
     ALL_ARMS.reduce((sum, arm) => sum + getArmGreenDuration(config, arm), 0) / ALL_ARMS.length;
-  return Math.min(140, Math.max(45, Math.round(avgBaseGreen * 3.5)));
+  return Math.min(120, Math.max(55, Math.round(avgBaseGreen * 4.0)));
 }
 
 /**
  * Computes green phase bounds `[minGreen, maxGreen]` in seconds from simulation config.
- * `armGreenDurations?.[arm] ?? config.greenDuration` acts as `maxGreen`, while `minGreen`
- * is capped at 12s so long-cycle presets do not hold empty approaches.
+ * Protects effective green ratio (minGreen >= ~65% baseGreen to avoid wasting 4.5s clearance)
+ * while allowing busy arms to extend up to 1.4x baseGreen.
  */
 export function getAdaptiveGreenBounds(config: SimConfig, arm?: ArmId): { minGreen: number; maxGreen: number } {
   const baseGreen = arm ? getArmGreenDuration(config, arm) : config.greenDuration;
-  const minGreen = Math.max(3, Math.min(baseGreen, Math.min(12, Math.round(baseGreen * 0.35))));
-  const maxGreen = Math.max(minGreen, baseGreen);
+  const minGreen = Math.max(5, Math.min(baseGreen, Math.min(12, Math.round(baseGreen * 0.48))));
+  const maxGreen = Math.max(minGreen, Math.min(180, Math.round(baseGreen * 1.4)));
   return { minGreen, maxGreen };
 }
 
@@ -159,8 +159,9 @@ export function getPhaseAdaptiveBounds(phase: SignalPhaseDef): { minGreen: numbe
   const minGreen =
     phase.minGreen !== undefined
       ? Math.max(3, Math.min(baseGreen, phase.minGreen))
-      : Math.max(3, Math.min(baseGreen, Math.min(12, Math.round(baseGreen * 0.35))));
-  return { minGreen, maxGreen: Math.max(minGreen, baseGreen) };
+      : Math.max(5, Math.min(baseGreen, Math.min(12, Math.round(baseGreen * 0.48))));
+  const maxGreen = Math.max(minGreen, Math.min(180, Math.round(baseGreen * 1.4)));
+  return { minGreen, maxGreen };
 }
 
 function scoreMetrics(m: ArmMetrics): number {
@@ -243,9 +244,19 @@ export function shouldExtendGreenPhase(
   }
 
   if (maxRedWait >= starvationWait) {
-    if (active.queued === 0 || (phaseElapsed >= Math.max(minGreen, Math.round(maxGreen * 0.75)) && maxRedWait > active.maxWait)) {
+    if (active.queued === 0 || (phaseElapsed >= Math.max(minGreen, Math.round(maxGreen * 0.6)) && maxRedWait > active.maxWait + 6)) {
       return false;
     }
+  }
+
+  // Fast gap-out only when green arm has truly drained and red arms are waiting
+  if (
+    hasWaitingRedArm &&
+    phaseElapsed >= Math.max(5, minGreen - 2) &&
+    active.queued === 0 &&
+    active.nearStopLine === 0
+  ) {
+    return false;
   }
 
   if (active.queued === 0 && active.approaching === 0 && active.nearStopLine === 0 && hasWaitingRedArm) {
@@ -334,7 +345,7 @@ function measurePhase(
 function getPhaseStarvationWait(phases: readonly SignalPhaseDef[]): number {
   if (phases.length === 0) return 60;
   const avgGreen = phases.reduce((s, p) => s + p.baseGreen, 0) / phases.length;
-  return Math.min(140, Math.max(45, Math.round(avgGreen * 3.5)));
+  return Math.min(120, Math.max(55, Math.round(avgGreen * 4.0)));
 }
 
 export function shouldExtendPhaseAdaptive(
@@ -370,9 +381,18 @@ export function shouldExtendPhaseAdaptive(
   }
 
   if (maxRedWait >= starvationWait) {
-    if (active.queued === 0 || (phaseElapsed >= Math.max(minGreen, Math.round(maxGreen * 0.75)) && maxRedWait > active.maxWait)) {
+    if (active.queued === 0 || (phaseElapsed >= Math.max(minGreen, Math.round(maxGreen * 0.6)) && maxRedWait > active.maxWait + 6)) {
       return false;
     }
+  }
+
+  if (
+    hasWaitingRed &&
+    phaseElapsed >= Math.max(5, minGreen - 2) &&
+    active.queued === 0 &&
+    active.nearStopLine === 0
+  ) {
+    return false;
   }
 
   if (active.queued === 0 && active.approaching === 0 && active.nearStopLine === 0 && hasWaitingRed) {

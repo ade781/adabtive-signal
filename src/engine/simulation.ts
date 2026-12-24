@@ -426,11 +426,15 @@ export class TrafficSimulation {
 
   private getPhaseGreenDuration(phaseIdx: number): number {
     const ph = this.phases[phaseIdx];
-    if (!ph) return this.config.greenDuration;
-    if (this.isClassic4ArmSplit()) {
-      return getArmGreenDuration(this.config, ARM_ORDER[phaseIdx % 4]);
+    const base = !ph
+      ? this.config.greenDuration
+      : this.isClassic4ArmSplit()
+        ? getArmGreenDuration(this.config, ARM_ORDER[phaseIdx % 4])
+        : Math.max(3, Math.min(180, ph.baseGreen));
+    if (this.config.adaptiveSignal && !this.eventDirector.isSensorBlackout()) {
+      return Math.min(180, Math.max(base, Math.round(base * 1.4)));
     }
-    return Math.max(3, Math.min(180, ph.baseGreen));
+    return base;
   }
 
   public reset(): void {
