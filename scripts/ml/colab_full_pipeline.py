@@ -16,10 +16,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ==============================================================================
-# CONFIGURATION
+# CONFIGURATION (tuned fast for Colab 2 vCPU + T4 GPU)
 # ==============================================================================
-EPISODES = 24          # 24 episodes x 600s = 4 hours of simulated traffic
-SECONDS_PER_EP = 600   # simulated seconds per episode
+EPISODES = 18          # 18 episodes x 180s = 54 min simulated traffic (~5-6x faster!)
+SECONDS_PER_EP = 180   # simulated seconds per episode
 WORKERS = 2            # match Colab CPU cores (default free tier = 2 vCPU)
 EPOCHS = 80            # PyTorch training epochs on GPU
 BATCH_SIZE = 512
@@ -206,46 +206,50 @@ const sim = new TrafficSimulation({
   ...scenario.patch,
   adaptiveSignal: false,
   signalPhasePreset: '4-phase-split',
-  fixedTimestepHz: 30,
+  fixedTimestepHz: 20, // minimum supported physics rate (1.5x faster than 30 Hz, 3x faster than 60 Hz)
   greenDuration: MAX_GREEN_SEC + 5,
   yellowDuration: 3,
   allRedDuration: 1.5,
-  incidentsEnabled: true,
-  microHazardsEnabled: true,
+  incidentsEnabled: false,
+  microHazardsEnabled: false,
+  sideFrictionEnabled: ep % 2 === 0,
 });
 sim.setSeed(seed);
-for (let w = 0; w < 400; w++) sim.step(0.05); // warmup 20s
+// Warm up 15s using max allowed dt=0.1 (2 substeps/call)
+for (let w = 0; w < 150; w++) sim.step(0.1);
 
 const totalDecisions = Math.floor(seconds);
 const lines: string[] = [];
 const header = ['episode', 'scenario', 'policy', 'seed', 'sim_time', ...STATE_NAMES, 'action', 'reward', ...STATE_NAMES.map((n) => `ns_${n}`), 'done'].join(',');
 lines.push(header);
 
+let snap = sim.getSnapshot();
 for (let d = 0; d < totalDecisions; d++) {
-  const before = sim.getSnapshot();
-  if (before.signal.activeColor !== 'green') {
-    for (let k = 0; k < 20; k++) sim.step(0.05);
+  if (snap.signal.activeColor !== 'green') {
+    for (let k = 0; k < 10; k++) sim.step(0.1);
+    snap = sim.getSnapshot();
     continue;
   }
-  const s = extractState(before);
-  const exitBefore = before.stats.totalExitedAllTime;
-  const action = chooseAction(before, policy, rng);
+  const s = extractState(snap);
+  const exitBefore = snap.stats.totalExitedAllTime;
+  const simTimeBefore = snap.stats.simTime;
+  const action = chooseAction(snap, policy, rng);
   if (action === 1) sim.forceAdvancePhase();
-  for (let k = 0; k < 20; k++) sim.step(0.05);
+  for (let k = 0; k < 10; k++) sim.step(0.1);
 
-  const after = sim.getSnapshot();
-  const ns = extractState(after);
-  const dExit = Math.max(0, after.stats.totalExitedAllTime - exitBefore);
+  // Reuse snapshot for next iteration to cut allocations in half
+  snap = sim.getSnapshot();
+  const ns = extractState(snap);
+  const dExit = Math.max(0, snap.stats.totalExitedAllTime - exitBefore);
   const qSum = ns[0] + ns[1] + ns[2] + ns[3];
   const wMax = Math.max(ns[4], ns[5], ns[6], ns[7]);
   const reward = Math.round((-0.1 * qSum - 0.01 * wMax + 1.5 * dExit - 0.25 * action) * 1000) / 1000;
   const done = d === totalDecisions - 1 ? 1 : 0;
-  lines.push(`${ep},${scenario.name},${policy},${seed},${before.stats.simTime.toFixed(1)},${s.join(',')},${action},${reward},${ns.join(',')},${done}`);
+  lines.push(`${ep},${scenario.name},${policy},${seed},${simTimeBefore.toFixed(1)},${s.join(',')},${action},${reward},${ns.join(',')},${done}`);
 }
 
 fs.writeFileSync(outFile, lines.join('\n') + '\n', 'utf8');
-const fin = sim.getSnapshot();
-console.log(`[ep ${ep + 1}] ${scenario.name} | ${policy} | rows=${lines.length - 1} | exited=${fin.stats.totalExitedAllTime} | avgWait=${fin.stats.avgWaitTime.toFixed(1)}s`);
+console.log(`[ep ${ep + 1}] ${scenario.name} | ${policy} | rows=${lines.length - 1} | exited=${snap.stats.totalExitedAllTime} | avgWait=${snap.stats.avgWaitTime.toFixed(1)}s`);
 '''
 with open(COLLECTOR_TS, "w", encoding="utf-8") as f:
     f.write(collector_code)
